@@ -30,11 +30,11 @@ Today's modern CI/CD pipelines are exceptional at finding problems and almost us
 > The problem isn't that scanners don't find the bugs.
 > It's that finding a bug and fixing it correctly are two completely different jobs.
 
-**CodeSentinel** is a proactive, autonomous site reliability engineer (SRE) and security researcher that closes that gap. It does not just flag issues, it reads your repository like an engineer would, plans a fix, writes the patch, tests it, re-scans it for the original vulnerability, and opens a pull request ready for human review.
+**CodeSentinel** is an AI-driven repository analysis and remediation pipeline that combines deterministic scanning, repository-wide context, and nine specialized LangGraph agent nodes. It investigates findings, plans repairs, applies patches, runs available builds and tests inside isolated containers, rechecks security, and proposes GitHub pull requests for human review.
 
-Instead of adding another dashboard of red warnings, CodeSentinel turns those warnings into shipped code.
+CodeSentinel distinguishes successful execution from verified remediation: unsupported or unsafe fixes, failed scans, missing test evidence, unresolved high-severity advisories, and failed PR creation can lead to `NEEDS_REVIEW`. Material changes with incomplete verification may be submitted as draft PRs; clean repositories or runs without valid patches do not require a PR. High-risk repairs require approval. Nothing is automatically merged.
 
-**Key Feature:** CodeSentinel includes a fully implemented Multi-Repository wildcard execution engine. You can trigger analysis across an entire GitHub organization (e.g., `github.com/org/*`), automatically discovering and scanning all repositories within that scope. For more details, see [PRODUCT.md](./PRODUCT.md).
+**Key Feature:** Multi-Repository wildcard execution can discover active repositories for a GitHub organization or user (e.g., `github.com/org/*`). Each repository receives its own task and viewer credential; a request exceeding 10 discovered repositories is rejected. For more details, see [PRODUCT.md](./PRODUCT.md).
 
 ---
 
@@ -45,32 +45,40 @@ Instead of adding another dashboard of red warnings, CodeSentinel turns those wa
 ### Architecture Overview (The Orchestrator Model)
 
 **Why We Replaced the Monolithic Backend:**
-Originally, CodeSentinel packaged all language runtimes, build tools, and SAST scanners into a single 5.5GB monolithic backend container. While functional, this huge image made deploying to cost-effective serverless environments (like Azure Container Apps Free Tier) impossible due to strict 5-minute image pull timeouts. 
+Packaging language runtimes, compilers and scanners alongside a public API makes deployment and execution isolation more difficult. CodeSentinel separates API orchestration from repository-controlled execution.
 
 **The Solution:**
-We decoupled the heavy lifting into an ephemeral architecture.
+The API manages durable jobs and dispatches ephemeral GitHub Actions workers; workers run repository-controlled scanners, builds and tests in a separate sandbox.
 
 #### 1. The Lightweight Orchestrator (Backend)
-- **Single Source of Truth**: The FastAPI backend acts as the central command. It manages webhooks, authenticates requests, and maintains job state using a dynamic database abstraction layer supporting both **SQLite** and **PostgreSQL**.
-- **Database Strategy**: CodeSentinel runs seamlessly on **SQLite** out-of-the-box for local development and lightweight orchestration, providing robust state management with zero setup. For mission-critical deployments and high concurrency, the system dynamically switches to **PostgreSQL** by simply providing a `DATABASE_URL`, securing row-level locking (`FOR UPDATE`) across workers.
-- **Micro-Container**: By stripping out heavy toolchains (Node, Java, Rust, Go), the orchestrator Docker image is now under 250MB, deploying instantly on Azure's free tier.
-- **Persistent Streams**: Real-time Server-Sent Events (SSE) read directly from the database, ensuring that if a user disconnects, they instantly receive the full history upon reconnecting.
+
+- **Single Source of Truth:** FastAPI manages job state, authenticated callbacks, approval cycles, view credentials, and ordered event records.
+- **Database Strategy:** SQLite is the default for local development and tests. PostgreSQL via `DATABASE_URL` is required when `ENVIRONMENT=production`; transactions and row locks protect concurrent transitions, while migrations initialize and evolve the schema.
+- **Lightweight API Container:** A multi-stage Docker image uses Python 3.12, includes a built React admin UI and ChromaDB's embedding model, and leaves repository scanners and language toolchains to the worker sandbox. The Azure Container Apps deployment workflow verifies the deployed application revision.
+- **Persistent Streams:** SSE replays ordered database events using sequence IDs, with live in-process notifications. The frontend hydrates from an authorized job snapshot, reconnects with fresh stream capabilities, and falls back to polling.
+- **Recovery:** A periodic scheduler claims dispatchable jobs and recovers stale attempts using heartbeat/lease fencing; approval and LLM-capacity pauses persist state for later worker attempts.
 
 #### 2. The Ephemeral Worker (GitHub Actions)
-- **Why GitHub Actions Worker?**: We shifted the LangGraph execution and SAST scanning to an ephemeral GitHub Actions worker model triggered via HTTP webhooks. This provides isolated execution environments, zero-maintenance scaling, and seamless telemetry streaming via authenticated HTTP callbacks, completely eliminating the need for complex localized worker infrastructure.
-- **Agent Mesh (`backend/agents/`)**: A swarm of stateless, specialized agents that execute within the worker process. Each agent acts as a distinct node in the LangGraph, executing heavy scans and posting granular state updates back to the orchestrator via HTTP webhooks.
-- **LangGraph & ChromaDB**: The AI workflow (powered by the unified LLM provider and LangGraph) runs inside the worker, while validated patches are sent back to the orchestrator to be permanently stored in ChromaDB (RAG).
+
+- **Why GitHub Actions Worker?** The API invokes `worker.yml` using workflow dispatch. Each attempt receives a task ID, target repository, commit SHA where available, backend callback URL and attempt ID. The release can pin the application revision; the worker verifies sandbox readiness and reports failures to the API.
+- **Agent Mesh (`backend/agents/`):** Nine LangGraph nodes run repository mapping, dependency analysis, static analysis, investigation, planning, generation, validation, security verification and PR authoring. The orchestrator controls conditional retries and resume entry points; recovery reconstructs the workspace and reapplies persisted patches.
+- **LangGraph & ChromaDB:** Workers hydrate state and query repository-scoped verified-fix memory through authenticated callbacks. Durable database job snapshots are the source for rehydrating ChromaDB after API replacement.
+- **Hardened Sandbox:** Repository-controlled execution uses a digest-pinned Docker image in production, with restricted privileges, bounded resources, offline execution by default, and separately prepared dependencies.
 
 ### Frontend
-- **React 18 & Vite:** Lightning-fast HMR and optimized production builds.
-- **Tailwind CSS:** Utility-first CSS for rapid, highly-customizable responsive design.
-- **Context API & Custom Hooks:** Decouples SSE streaming state and asynchronous HTTP mutations.
+
+- **React 18.2 & Vite 8:** React UI with a Vite development proxy and static production build; Tailwind CSS 3.4, Lucide icons and a diff viewer.
+- **Tailwind CSS:** Responsive landing page, pipeline dashboard, light/dark theme, category-filtered findings, confidence score, diffs, approval modal, LLM waiting state and PR outcome.
+- **Context API & Custom Hooks:** SSE replay, hydration, polling fallback, session restoration and task/cycle-scoped credentials in session storage. The admin dashboard is also served on the API origin for first-party session cookies.
 
 ### Tooling
-- **SAST Runners & Analyzers:** 18 specialized scanning modules — 8 standard SAST tools (`Semgrep`, `SonarQube` (if available), `Bandit`, `Flake8`, `Pylint`, `ESLint`, `Go Vet`, and `Cargo Clippy`) serve as the deterministic baseline, plus 10 custom scanning modules for memory/resource leak detection, dead code detection, built-in hardcoded secrets detection, and circular dependency analysis.
-- **Dependency & Registry Checks:** Real-time vulnerability queries via OSV.dev and live registry queries across NPM, PyPI, Maven Central, Go Proxy, and Crates.io.
-- **PyGithub:** Safely abstracts cross-fork Pull Request creation and branch management.
-- **Pure Python Patch Engine:** A custom-built Search/Replace engine that bypasses strict `git apply` constraints to guarantee reliable AI code insertion.
+
+- **SAST Runners & Analyzers:** Semgrep, Bandit, Flake8, Pylint, project-aware ESLint, Go Vet, Cargo Clippy and opt-in SonarQube. Custom checks cover N+1 patterns, resource leaks, ReDoS, duplicate code, circular dependencies, long methods, conservative dead-code detection, HTML/CSS quality, hardcoded secrets and symlinks. Coverage depends on language, tooling and project configuration; failed or unavailable scans are reported rather than treated as clean.
+- **Dependency & Registry Checks:** OSV.dev advisory queries and registry lookups across npm, PyPI, Maven Central, Go Proxy and Crates.io; npm lockfile-aware version resolution, Python pyproject/requirements parsing, and compatibility-checked upgrade candidates. Unsupported upgrades remain advisory-only.
+- **Dependency Repair & Validation:** Deterministic supported repairs, npm and uv lockfile synchronization, transactional rollback on dependency failures, trusted runtime preparation, restricted registry dependency resolution, and offline build/test execution.
+- **PyGithub & Git:** Permission checks, fork/branch management and draft/regular PR creation using a separate trusted workspace; reapply patch text, verify base commit, changed files and required lockfiles before pushing.
+- **Pure Python Patch Engine:** Contextual Search/Replace with path checks and structured patch validation; rejects unsafe, ambiguous or invalid changes rather than guaranteeing a successful patch.
+- **LLM & Context:** Groq routing across GPT-OSS-20B, GPT-OSS-120B and Qwen 3.6 27B, shared database-backed key budgets, AST import graph, context pruning, prompt/response caching and verified-fix retrieval.
 
 ---
 
@@ -78,26 +86,32 @@ We decoupled the heavy lifting into an ephemeral architecture.
 
 ```mermaid
 graph TD
-    A[User Submits Repo URL] -->|POST /api/analyze| B(FastAPI Orchestrator)
-    B -->|Creates SQLite Job| C[(SQLite State)]
-    B -->|Triggers Worker| D[Python Worker Process]
-    
+    A[User Submits Repo URL] -->|POST /api/v1/analyze| B(FastAPI Orchestrator)
+    B -->|Persist task and event state| C[(SQLite local / PostgreSQL production)]
+    B -->|GitHub workflow dispatch| D[Ephemeral Python Worker]
+
     subgraph Ephemeral Worker
     D --> E[LangGraph Execution]
-    E --> F[Repo Mapper & Scanners]
+    E --> F[Repo Mapper, Dependency Analyzer and Static Analysis]
     F --> G[Bug Investigator]
-    G --> H[Code Generator]
+    G --> P[Repair Planner]
+    P -->|Low risk or approved| H[Code Generator]
+    P -->|High risk: persist approval cycle| B
     H --> I[Validator]
-    I -->|If Tests Pass| J[PR Author]
+    I -->|Retryable failure| H
+    I -->|Validation passes| S[Security Verifier]
+    S -->|Retryable finding| H
+    S -->|Verified or retries exhausted| J[PR Author]
+    I -->|Unresolvable or no evidence| J
     end
-    
-    J -->|Open Pull Request| K[GitHub API]
-    
-    D -.->|Webhook State Updates| B
-    B -.->|SSE Real-time Stream| L(Frontend Dashboard)
-    
-    I -.->|Save Validated Fixes| B
-    B -.->|Store| M[(ChromaDB)]
+
+    J -->|Regular or draft PR when material changes exist| K[GitHub API]
+    D -.->|Signed state, events and heartbeats| B
+    B -.->|Authorized snapshot and SSE replay| L(Frontend Dashboard)
+    L -->|Cycle-scoped approval decision| B
+    D -.->|Verified fix memory query| B
+    C -->|Verified fix records| M[(ChromaDB)]
+    M -.->|Repository-scoped retrieval| B
 ```
 
 ---
@@ -105,78 +119,94 @@ graph TD
 ## Local Setup Instructions
 
 ### 1. Prerequisites
-- Python 3.10+
-- Node.js 18+
-- Git and standard SAST tools.
+
+- Python 3.12+ (CI and the API/worker images use Python 3.12)
+- Node.js 22 (CI uses 22.23.5) and npm
+- Git, Docker for actual worker sandbox execution, and a GitHub token with the necessary repository and workflow permissions.
+- Groq API credentials and a publicly reachable API callback URL for hosted GitHub Actions workers.
 
 **Required Tools Installation:**
-```bash
-pip install semgrep bandit flake8 pylint
-```
-*Note: `eslint`, `go vet`, and `cargo clippy` must exist in the target repository being analyzed, not in the CodeSentinel environment. `sonar-scanner` (SonarQube) is optional and the pipeline gracefully degrades without it.*
+Install Docker and Git on a machine that runs the worker. The worker workflow pulls the pinned sandbox image from GitHub Container Registry; the image includes Python, Node.js, Go, Rust, Java, Maven, Gradle and scanners. Local API/frontend development does not require installing repository scanners directly on the API host. For local sandbox work, use the image and verification workflow in [sandbox/](./sandbox/).
 
 ### 2. Clone & Backend Setup
+
 ```bash
 git clone https://github.com/udarshcodes/codesentinel.git
 cd codesentinel/backend
 
-python3.10 -m venv venv  # Or python --version to check and use python3 if needed
+python3.12 -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+# Worker development/tests additionally require:
+python -m pip install -r requirements-worker.txt uv
 ```
 
 ### 3. Frontend Setup
+
 ```bash
 cd ../frontend
-npm install
+npm ci
 ```
 
 ### 4. Environment Variables
-Create a `.env` file in the `backend/` directory (see `.env.example` for a full template):
+
+Create a `.env` file in the `backend/` directory (see [`backend/.env.example`](./backend/.env.example)):
 ```env
-# Required: Unified pool of up to 6 API keys for rate limit load balancing
+# Required for AI analysis: configure one or more unified Groq keys
 GROQ_API_KEY_1=gsk_your_key_1
-GROQ_API_KEY_2=gsk_your_key_2
-GROQ_API_KEY_3=gsk_your_key_3
-GROQ_API_KEY_4=gsk_your_key_4
-GROQ_API_KEY_5=gsk_your_key_5
-GROQ_API_KEY_6=gsk_your_key_6
+# GROQ_API_KEY_2=...
+# GROQ_API_KEY_3=...
+# GROQ_API_KEY_4=...
+# GROQ_API_KEY_5=...
+# GROQ_API_KEY_6=...
+# Alternatively GROQ_API_KEY accepts comma-separated keys
 
-# Optional: Daily token budget per key is determined dynamically via rate limit headers
+# Optional: configured daily token budget per key (default 500000)
+# GROQ_TOKENS_PER_KEY=500000
+# Optional legacy emergency key, if explicitly configured
+# GROQ_EMERGENCY_KEY=gsk_emergency_key
 
-# Required: For cloning, pushing, and opening PRs
+# Required for dispatch; worker also needs appropriate GitHub access
 GITHUB_TOKEN=ghp_your_personal_access_token
+WORKER_REPO=udarshcodes/codesentinel
 
-# Optional: Worker Configuration
+# Required for authenticated worker callbacks (match the GitHub secret)
 WORKER_WEBHOOK_SECRET=your_worker_secret_here
 
-# Optional: Public URL of this backend (the worker posts state updates here)
-BACKEND_URL=http://localhost:8000
+# A hosted worker cannot reach localhost; use your public callback URL
+BACKEND_URL=https://your-public-backend.example
 
-# Required: Master password to access the /admin observability dashboard
-ADMIN_SECRET=your_super_secret_password
+# Required for the admin dashboard
+ADMIN_SECRET=your_strong_admin_secret
 
-# Optional: Storage paths (defaults shown)
+# Optional storage paths
 TEMP_REPO_PATH=/tmp/repos
 CHROMA_PERSIST_PATH=./chroma_data
+# DB_PATH=./codesentinel.db
 
-# Optional: CORS allowed origins (comma-separated)
+# Optional: CORS allowed origins
 CORS_ORIGINS=http://localhost:5173,http://localhost:3000
 
-# Optional: Slack/webhook URL for key exhaustion alerts
+# Optional: key exhaustion alert webhook
 # ALERT_WEBHOOK_URL=https://hooks.slack.com/services/your/webhook/url
 
-# Optional: GitHub Webhook Secret (for HMAC SHA-256 payload verification)
-# GITHUB_WEBHOOK_SECRET=your_webhook_secret_here
+# Required for signed webhooks in production
+GITHUB_WEBHOOK_SECRET=your_github_webhook_secret
 
-# Optional: PostgreSQL connection string for production deployments
-# DATABASE_URL=postgresql://user:password@localhost/codesentinel
+# Development defaults to SQLite. Production requires PostgreSQL.
+ENVIRONMENT=development
+# DATABASE_URL=postgresql://user:password@host:5432/codesentinel
 ```
+1. In the worker repository, configure Actions secrets referenced by [`worker.yml`](./.github/workflows/worker.yml): the Groq keys, `WORKER_GITHUB_TOKEN`, matching `WORKER_WEBHOOK_SECRET`, and PostgreSQL `DATABASE_URL` for the production-mode worker. Set `SONAR_TOKEN` only if configuring the optional Sonar integration.
+2. Use the same durable PostgreSQL database for production worker key-state accounting and API job state. Set `ENVIRONMENT=production` on the deployed API and configure its webhook secrets. Use a digest-pinned `SANDBOX_IMAGE` for any production worker execution. Never put real secrets in the repository.
+3. For a separately hosted frontend, set its build-time `VITE_API_URL` to the deployed API origin; the local Vite proxy defaults to `http://localhost:8000`.
 
 ### 5. Run the Application
+
 **Start the Backend (Terminal 1):**
 ```bash
 cd backend
+source venv/bin/activate
 python main.py
 # Runs Uvicorn on http://localhost:8000
 ```
@@ -188,7 +218,9 @@ npm run dev
 # Runs Vite on http://localhost:5173
 ```
 
-Navigate to `http://localhost:5173` to use the app.
+Navigate to `http://localhost:5173` to use the app. Running these two processes starts the control plane and interface, not a local LangGraph worker. Full analysis requires the configured GitHub Actions worker and a callback URL reachable from it. The API-hosted `/admin` requires its bundled build; during local development use the frontend's `/admin` route.
+
+Run checks from the repository root with the backend virtual environment active: `python -m pytest backend/tests -q` (sandbox integration requires Docker and the configured image). For the frontend: `cd frontend && npm test && npm run lint && npm run build`. The repository contains 116 backend test modules and 11 frontend test files; CI also includes sandbox verification and production smoke/diagnostics workflows.
 
 ---
 
@@ -196,41 +228,48 @@ Navigate to `http://localhost:5173` to use the app.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/api/analyze` (or `/api/v1/analyze`) | Initiates the headless pipeline for a single `repo_url` or multi-repository organization wildcard (`github.com/org/*`), returning unique UUID `task_id`(s) without blocking HTTP response. |
-| `GET`  | `/api/v1/job/{task_id}/stream-capability` | Generates a short-lived, single-use SSE capability token for authorized viewers. |
-| `GET`  | `/api/stream` | SSE endpoint streaming real-time `PipelineState` payloads. Requires `task_id` and `capability` query parameters. |
-| `POST` | `/api/job/{task_id}/event` (or `/api/v1/job/{task_id}/event`) | Internal webhook used by the background worker to stream granular state updates to the orchestrator. |
-| `POST` | `/api/approve/{task_id}` (or `/api/v1/approve/{task_id}`) | Unblocks the LangGraph pipeline with a human `approved` or `rejected` decision. Requires task-scoped `approval_token`. |
-| `POST` | `/api/job/{task_id}/retry-pr` (or `/api/v1/job/{task_id}/retry-pr`) | Retries pull request generation if a previous attempt failed, safely rolling back the pipeline state. |
-| `POST` | `/api/webhook/github` (or `/api/v1/webhook/github`) | Automated CI/CD webhook endpoint triggering analysis on GitHub push and PR events with HMAC SHA-256 signature verification (`X-Hub-Signature-256`). |
-| `GET`  | `/health`, `/live`, `/ready`, `/metrics` | Observability endpoints returning system health status, liveness, readiness, and queue/execution job metrics. |
-| `GET`  | `/api/v1/admin/telemetry` | Protected endpoint returning LLM key rotation stats, agent token usage, and key pool status. Requires `admin_session` cookie. |
+| `POST` | `/api/analyze` (or `/api/v1/analyze`) | Queues a GitHub repo or wildcard (up to 10 active repos); accepts optional `commit_sha` and returns `task_id`, `view_token` and per-repository `tasks`. Rate limited to 2/minute. |
+| `GET` | `/api/v1/job/{task_id}/view` | Authorized job snapshot, agent history and last event sequence; requires Bearer view token. |
+| `GET` | `/api/v1/job/{task_id}/stream-capability` | Exchanges Bearer view token for a short-lived, single-use SSE capability. |
+| `GET` | `/api/stream` (or `/api/v1/stream`) | Streams ordered events with `task_id`, `capability` and optional `last_event_id` (or Last-Event-ID header). |
+| `POST` | `/api/v1/job/{task_id}/issue-approval-token` | Mints a task/fix/cycle-scoped credential for the current pending approval; requires Bearer view token. |
+| `POST` | `/api/v1/job/{task_id}/recover-credential` | Recovers a lost approval credential for the active fix/cycle with an authorized viewer. |
+| `POST` | `/api/approve/{task_id}` (or `/api/v1/approve/{task_id}`) | Resolves approval with decision, approval token, fix ID and approval cycle ID; approved tasks can be redispatched, rejection ends in review. |
+| `POST` | `/api/v1/job/{task_id}/retry-pr` | Authorized retry of PR creation for a terminal job. |
+| `GET/POST` | `/api/v1/job/{task_id}/state` | Signed worker-only state hydration/persistence using active attempt identity. |
+| `POST` | `/api/v1/job/{task_id}/event`, `/heartbeat`, `/llm-exhaustion`, `/fix-memory/query` (same job prefix) | Signed worker-only event, heartbeat, capacity-wait and repository-scoped RAG callbacks. |
+| `POST` | `/api/webhook/github` (or `/api/v1/webhook/github`) | Accepts signed GitHub push (main/master) and PR opened/synchronize events; production requires HMAC verification. |
+| `GET` | `/health`, `/live`, `/ready`, `/metrics` | Health, liveness, database/configuration readiness and process metrics. |
+| `POST` | `/api/v1/admin/login`, `/api/v1/admin/logout` | Creates/revokes database-backed administrator session using trusted origin checks. |
+| `GET` | `/api/v1/admin/telemetry` | Protected admin metrics and reported worker token/cache usage (latest 100 job snapshots); requires admin_session cookie. |
+
+The public viewer/approval endpoints and worker endpoints serve different authorization purposes. A task ID alone does not grant access.
 
 ---
 
 ## CI/CD Integration (GitHub Webhooks)
 
-CodeSentinel analyzes repositories automatically when a Pull Request is opened or code is pushed. To set this up, configure a webhook in your GitHub repository pointing to your deployed backend's `/v1/webhook/github` endpoint. Ensure you configure a `GITHUB_WEBHOOK_SECRET` to secure the payloads and automatically trigger the CodeSentinel pipeline whenever a Pull Request is opened or a push lands on `main`.
+CodeSentinel supports two integration paths: native GitHub webhooks and a drop-in GitHub Actions workflow. A native webhook to `https://your-api.example/api/v1/webhook/github` uses the matching `GITHUB_WEBHOOK_SECRET` and queues analysis for pushes to main/master and Pull Requests opened or synchronized.
 
 **Setup Instructions:**
 1. Navigate to your target repository on GitHub.
-2. Go to **Settings** -> **Secrets and variables** -> **Actions** -> **New repository secret**.
-3. Name the secret `CODESENTINEL_API_URL` and set the value to the public URL of your deployed CodeSentinel backend (e.g., `https://api.codesentinel.yourdomain.com`).
-4. Copy the `codesentinel.yml` file into your repository's `.github/workflows/` directory.
+2. For a native webhook, go to **Settings** → **Webhooks** → **Add webhook**. Use the full API endpoint above, application/json content type, and the matching secret; select push and pull request events.
+3. For the workflow integration instead, go to **Settings** → **Secrets and variables** → **Actions** → **New repository secret**. Set `CODESENTINEL_API_URL` to the public API origin (not the full webhook path).
+4. Copy [`ci-cd-template/.github/workflows/codesentinel.yml`](./ci-cd-template/.github/workflows/codesentinel.yml) into the target repository's `.github/workflows/` directory.
 
-Once configured, CodeSentinel will automatically analyze incoming code and post a comment directly on your PRs with a link to the live SSE telemetry stream!
+The workflow submits analysis through `/api/analyze` and posts a PR submission receipt with the task ID and workflow link. It deliberately does not publish viewer or approval credentials or a live telemetry link; submission does not establish a successful scan or repair. The native webhook returns a task receipt. These are alternative triggers, so avoid configuring both for the same event unless duplicate submissions are intended.
 
 ---
 
 ## Security Considerations
 
-1. **Deterministic Patching:** The custom Python patch engine ensures exactly what the AI suggests is applied, bypassing brittle system patch limits while maintaining strict character matching and forbidding LLM abbreviations.
-2. **Ephemeral Branching & Sandboxing:** The pipeline operates on temporary Git branches (`agent/fix-*`). Local file modifications are completely discarded if validation loops hit the maximum retry limit. To prevent malicious LLM code generation from executing arbitrary operations on the host, all untrusted code execution (such as `npm run build`, `pytest`, or compilation during validation) runs strictly within memory-bounded, ephemeral Docker sandboxes featuring dropped capabilities, restricted network access, and read-only filesystems.
-3. **Secret Management & Transport:** LLM API keys and GitHub tokens are strictly confined to the backend environment. Tokens are handled securely via local git configuration (`http.extraheader`) rather than command-line remote URLs, ensuring they never leak into process logs or `.git/config`.
-4. **Input Validation:** All repository URLs are strictly validated against allowlist regex patterns to prevent Server-Side Request Forgery (SSRF) and command injection before any cloning occurs.
-5. **Approval State Integrity:** The orchestration layer enforces strict state machine fencing. When a job is in the pending human approval state (`WAITING_FOR_APPROVAL`), all generic worker state updates via the webhook are aggressively rejected (`HTTP 409 Conflict`). This guarantees that only cryptographically verifiable human decisions from the authorized frontend can resolve the approval.
-6. **Transactional Event Consistency:** All state transitions in the orchestrator utilize strict database transactional locking (SQLite `BEGIN EXCLUSIVE` or PostgreSQL `FOR UPDATE`). Server-Sent Events (SSE) and worker dispatches are strictly executed *after* a successful database commit, ensuring absolute telemetry consistency between the UI and backend and avoiding split-brain scenarios.
-7. **Rate Limiting & Anti-Brute Force:** Key API endpoints, including the main analysis trigger and the administrative dashboard, are strictly protected with IP-based rate limiting (SlowAPI). This prevents Denial of Wallet (exhausting LLM tokens) and Denial of Service (overloading concurrent Git cloning).
+1. **Deterministic Patching:** Structured Search/Replace checks and safe filesystem operations constrain patch application. Unsupported, invalid or ambiguous changes can be rejected, and dependency changes are rolled back when required lockfile synchronization fails.
+2. **Ephemeral Branching & Sandboxing:** In production, repository-controlled scanners, builds and tests use a digest-pinned Docker image with memory/process limits, dropped capabilities, no-new-privileges, a read-only container root and offline execution by default. The temporary repository mount is writable for builds/repairs; restricted dependency preparation uses isolated workspaces. SonarQube is optional and needs operator configuration.
+3. **Secret Management & Transport:** Git credentials are injected through isolated subprocess environment configuration (`http.extraHeader`), not tokenized remote URLs. Sandbox commands do not receive worker secrets. Viewer and approval credentials are scoped and stored in session storage; SSE capabilities are single-use and scrubbed from access logs. Admin cookies are HttpOnly and Secure in production.
+4. **Input Validation:** GitHub HTTPS URLs and supplied commit SHAs are validated for analysis requests. Safe path traversal and symlink checks limit repository filesystem access; untrusted Git hooks are disabled. PR authoring uses a fresh trusted checkout, replays patches and checks the actual diff/base commit.
+5. **Approval State Integrity:** Decisions require a valid, expiring task/fix/cycle-bound approval credential; view tokens may mint/recover current credentials but do not directly approve. Approval and worker state mutations are fenced by persisted job state. Rejection ends the job in review.
+6. **Transactional Event Consistency:** Database transactions (SQLite exclusive transaction or PostgreSQL row locking) protect state transitions. Worker HMACs cover method, path, task, timestamp, attempt, commit, repo and body; stale attempts are rejected. Events are persisted before notification, and sequence replay/hydration helps clients recover from disconnects.
+7. **Rate Limiting & Anti-Brute Force:** SlowAPI limits analysis, credential issuance/recovery, PR retries and admin login/telemetry. Explicit CORS/admin-origin checks, database-backed sessions, production webhook secrets, and bounded scanner outputs provide additional defenses. These measures reduce risk, but do not establish complete security or guarantee every repair is correct.
 
 ---
 
@@ -242,15 +281,17 @@ codesentinel/
 │   ├── azure-static-web-apps-*.yml  # Azure Static Web Apps deployment
 │   ├── codesentinel-api-*.yml       # Azure Container Apps API deployment
 │   ├── sandbox.yml                  # Docker sandbox image build workflow
-│   └── worker.yml                   # Ephemeral LangGraph worker dispatch
+│   ├── worker.yml                   # Ephemeral LangGraph worker dispatch
+│   ├── ci.yml                       # Backend and frontend application checks
+│   ├── production-smoke.yml         # Manual deployed application smoke checks
+│   └── production-diagnostics.yml   # Production diagnostic workflow
 ├── backend/
 │   ├── main.py                  # FastAPI entry point & lifespan manager
-│   ├── state.py                 # Global state and SSE queues
+│   ├── state.py                 # Process metrics and SSE broadcast helpers
 │   ├── orchestrator.py          # LangGraph state machine
 │   ├── worker.py                # Standalone LangGraph agent worker execution
 │   ├── config.py                # Environment & LLM key rotation pool
 │   ├── limiter.py               # SlowAPI rate limiter instance
-│   ├── codesentinel.db          # SQLite orchestrator state database
 │   ├── Dockerfile               # Backend container image
 │   ├── requirements.txt         # Core dependencies
 │   ├── requirements-worker.txt  # Worker dependencies
@@ -264,23 +305,23 @@ codesentinel/
 │   ├── agents/                  # LangGraph Node Actors
 │   │   ├── repo_mapper.py       # Builds LLM architectural map of target repo
 │   │   ├── dependency_analyzer.py # Identifies outdated packages and CVEs (PyPI/npm/Maven/Go)
-│   │   ├── static_analysis.py   # 25 scanning modules (8 SAST tools + 17 custom)
+│   │   ├── static_analysis.py   # Multilanguage SAST, quality, security and performance checks
 │   │   ├── bug_investigator.py  # LLM RAG root-cause analysis
 │   │   ├── repair_planner.py    # Formulates fixes & requests human approval
 │   │   ├── code_generator.py    # Generates Search/Replace blocks
 │   │   ├── validator.py         # Pre-test build verification & dynamic test suite execution
-│   │   ├── security_verifier.py # Re-runs SAST to verify vulnerabilities are fixed
-│   │   └── pr_author.py         # Pull Request synthesizer
+│   │   ├── security_verifier.py # Re-runs static analysis and relevant dependency checks
+│   │   └── pr_author.py         # Trusted Git workspace, material diffs and regular/draft PRs
 │   ├── models/
 │   │   └── pipeline_state.py    # Strictly typed state schema
-│   ├── tests/                   # Automated unit and integration test suite (90+ test files, 360+ tests)
+│   ├── tests/                   # 116 backend test modules (unit, regression and integration)
 │   ├── tools/
 │   │   ├── llm_router.py        # Multi-tier LLM routing with token budgets
 │   │   ├── key_dispatcher.py    # Round-robin API key rotation with daily budgets
 │   │   ├── auth.py              # Worker-to-Orchestrator HMAC auth client
 │   │   ├── patch_applier.py     # Pure Python search & replace patch engine
 │   │   ├── github_client.py     # PyGithub abstraction layer
-│   │   ├── vector_store.py      # ChromaDB fix memory (RAG store)
+│   │   ├── vector_store.py      # Repository-scoped ChromaDB retrieval
 │   │   ├── osv_client.py        # OSV.dev vulnerability batch query client
 │   │   ├── safe_path.py         # Directory traversal prevention utility
 │   │   ├── safe_repo.py         # Safe filesystem operations for repo access
@@ -291,21 +332,42 @@ codesentinel/
 │   │   ├── context_cache.py     # In-memory LRU session cache for repo context
 │   │   ├── context_pruner.py    # AST-aware function extraction & diff pruning
 │   │   ├── response_cache.py    # LLM response LRU cache with disk persistence
-│   │   └── prompt_cache.py      # Version-controlled system prompts
+│   │   ├── prompt_cache.py      # Version-controlled system prompts
+│   │   ├── fix_memory.py        # Rehydrate verified fix records from job snapshots
+│   │   ├── dependency_transaction.py # Dependency repair rollback
+│   │   ├── npm_lock_repair.py   # Synchronize npm lockfiles
+│   │   ├── uv_lock_repair.py    # Synchronize uv lockfiles
+│   │   ├── node_dependencies.py # Restricted npm dependency preparation
+│   │   ├── project_dependencies.py # Restricted Python wheel preparation
+│   │   ├── python_runtime.py    # Trusted declared Python runtime preparation
+│   │   ├── eslint_scan.py       # Project-aware ESLint scanning
+│   │   ├── remediations.py      # Deterministic supported code/dependency repairs
+│   │   ├── pipeline_outcome.py  # Completion vs review outcome
+│   │   ├── worker_usage.py      # Cumulative worker usage snapshots
+│   │   ├── release_probe.py     # Deployed revision and admin checks
+│   │   └── worker_failure_callback.py # Signed startup/workflow failure reporting
 ├── ci-cd-template/              # Drop-in automation scripts for target repos
 │   └── .github/workflows/       
 │       ├── codesentinel.yml     # GitHub webhook CI/CD reference config
 │       └── azure-container-apps.yml # Azure Container Apps deployment
 ├── sandbox/                     # Docker sandbox for untrusted code execution
 │   ├── Dockerfile               # Sandbox container image (memory-bounded, capabilities dropped)
-│   └── scripts/                 # Sandbox helper scripts
+│   ├── requirements.in          # Sandbox dependency inputs
+│   ├── requirements.txt         # Pinned scanner/runtime dependencies
+│   ├── rules/security.yaml      # Bundled Semgrep rules
+│   └── scripts/                 # Sandbox capability verification
 ├── scripts/
-│   └── setup.sh                 # Environment setup and setup helper script
+│   ├── setup.sh                 # Environment setup helper
+│   ├── production_smoke.py      # Browser/API production smoke checks
+│   └── test_clean_install.py    # Clean install checks
 ├── docker-compose.yml           # Multi-container orchestration configuration
 ├── nginx.conf                   # Reverse proxy routing configuration
 └── frontend/
     ├── Dockerfile               # Frontend container image
     ├── index.html               # HTML entry point
+    ├── package.json             # Scripts and dependencies
+    ├── package-lock.json        # Locked npm dependencies
+    ├── staticwebapp.config.json # Azure SPA navigation fallback
     ├── vite.config.js           # API proxy configuration
     ├── tailwind.config.js       # Tailwind CSS configuration
     ├── postcss.config.js        # PostCSS plugin configuration
@@ -320,7 +382,11 @@ codesentinel/
         │   ├── usePipeline.js   # SSE connection management & auto-retry
         │   └── useApproval.js   # Async mutation hook for human intervention
         ├── services/
-        │   └── credentialStore.js # Secure credential storage service
+        │   ├── credentialStore.js # Task/cycle-scoped session credentials
+        │   ├── analysisSession.js # Restore active session and selected task
+        │   └── adminUrl.js      # API-origin admin route
+        ├── utils/               # Pipeline progress calculation
+        ├── __tests__/           # Frontend regression tests
         ├── pages/
         │   └── admin/
         │       └── AdminDashboard.jsx # System observability dashboard
@@ -333,6 +399,7 @@ codesentinel/
             │   ├── LLMWaitingState.jsx # LLM capacity waiting indicator
             │   ├── PRSummary.jsx       # Pull Request summary card
             │   ├── PipelineDashboard.jsx # Top-level dashboard layout
+            │   ├── PipelineNav.jsx     # Pipeline navigation
             │   ├── PipelineView.jsx    # Real-time pipeline stage tracker
             │   └── ThemeToggle.jsx     # Dark/light mode switch
             └── landing/         # Landing page components

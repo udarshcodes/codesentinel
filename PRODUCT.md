@@ -3,70 +3,68 @@
 **Live Demo:** [https://salmon-ground-0362fac00.7.azurestaticapps.net/](https://salmon-ground-0362fac00.7.azurestaticapps.net/)
 
 ## 1. Executive Summary
-CodeSentinel is an advanced, autonomous AI agent mesh designed to identify, analyze, and remediate vulnerabilities and structural bugs within modern codebases. By leveraging a deterministic state machine (LangGraph) integrated with tiered Large Language Models (LLMs), CodeSentinel operates as a proactive, autonomous site reliability engineer (SRE) and security researcher. The system maps repositories, executes static analysis, generates AST-aware code patches, validates repairs against testing suites, runs targeted security re-verifications, and authors production-ready GitHub Pull Requests entirely autonomously.
+CodeSentinel is an AI-driven vulnerability analysis and code remediation pipeline using nine specialized LangGraph agent nodes, tiered Groq LLMs, deterministic scanners and an isolated execution boundary. The system maps repositories, investigates findings using repository-scoped verified-fix retrieval, plans and applies repairs, validates builds and available test suites, re-runs static and relevant dependency analysis, and proposes GitHub Pull Requests. Sensitive repairs require human approval. Successful verification, review-required outcomes and infrastructure failures are distinguished explicitly; a finished analysis does not imply a verified fix, and PRs are not automatically merged.
 
 ## 2. Problem Statement
-Modern CI/CD pipelines are excellent at *detecting* issues via static application security testing (SAST), linting, and dependency scanning, but fundamentally fail at *remediation*. Developers are bombarded with alerts, leading to alert fatigue and growing technical debt. Critical fixes are delayed, and inconsistent patches arise when different engineers fix the same class of bug differently. Traditional AI coding assistants are reactive, requiring human-in-the-loop prompting and localized context gathering. There is a critical need for an asynchronous, autonomous pipeline capable of digesting global repository context, synthesizing architectural understanding, executing high-confidence code repairs, and verifying security fixes without manual intervention.
+Modern CI/CD pipelines are effective at *detecting* issues through static application security testing (SAST), linting and dependency scanning, but remediation still requires understanding repository context, identifying compatible repairs and validating changes. Developers can face alert fatigue, growing technical debt and inconsistent fixes. Traditional AI coding assistants are often reactive, requiring manual prompts and localized context gathering. A repository-level asynchronous pipeline can coordinate those steps while retaining human oversight and evidence-based outcomes.
 
 ## 3. Solution Overview
-CodeSentinel bridges the gap between detection and remediation. When triggered, it performs a complete ingestion of the target repository. It utilizes a multi-agent architecture where highly specialized AI agents handle distinct phases of the remediation lifecycle:
-1. **Contextual Mapping:** Building an LLM-synthesized architectural mapping of the repository.
-2. **Deep Investigation:** Triaging anomalies detected by traditional static analyzers, utilizing Retrieval-Augmented Generation (RAG) against past successful fixes.
-3. **Repair Planning:** Formulating multi-file architectural repair strategies, with human-in-the-loop approval gates for high-risk operations (e.g., Auth, DB schemas).
-4. **Code Generation:** Applying precise, contextually aware code patches.
-5. **Validation:** Verifying structural integrity post-repair via syntax checks and test suite executions.
-6. **Security Verification:** File-scoped, post-patch execution of security scanners (Bandit/Semgrep) to guarantee vulnerability closure.
-7. **PR Authoring:** Generating rich, conventional pull requests for human review.
+CodeSentinel bridges the gap between detection and remediation. It accepts GitHub repositories or organization/user wildcards (up to 10 active repositories per request), runs a separate job for each target, and uses specialized agents at distinct phases of the remediation lifecycle:
+1. **Contextual Mapping:** Clone and map the intended repository revision, including an AST/import dependency graph and LLM-synthesized repository context.
+2. **Deep Investigation:** Combine dependency checks, static analyzers, custom detectors and LLM triage with Retrieval-Augmented Generation (RAG) against verified fixes from the same repository.
+3. **Repair Planning:** Formulate prioritized fixes, exclude advisory-only findings from automated remediation, and request per-fix human approval for high-risk operations (e.g., authentication, database schema or cryptography changes).
+4. **Code Generation:** Apply guarded Search/Replace patches and supported deterministic transformations. Coordinate dependency changes with npm/uv lockfiles and rollback if dependency synchronization fails.
+5. **Validation:** Check syntax and material changes, prepare supported target runtimes/dependencies, execute applicable builds and test suites in the sandbox, and record diagnostics. Missing evidence, unavailable tooling or failed tests are not represented as proof of a verified repair.
+6. **Security Verification:** Re-run static analysis, check remaining/new findings on modified files and applicable dependency advisories, and retry eligible repairs with structured failure context.
+7. **PR Authoring:** Reapply changes in a separate trusted checkout and verify Git diff integrity before creating a regular or draft PR, subject to permissions and material changes. Unverified outcomes require review; no automatic merge occurs.
 
 ## 4. System Architecture
 
 ### 4.1 Component Breakdown
-CodeSentinel is built on a modern, decoupled architecture prioritizing extreme fault tolerance, real-time observability, and horizontal scalability.
+CodeSentinel uses a decoupled API, durable state store, ephemeral worker and hardened toolchain sandbox.
 
-- **Frontend Visualization Layer (React + Vite + Tailwind):** 
-  A high-performance React application serving as the control plane. It consumes Server-Sent Events (SSE) to render real-time telemetry of the LangGraph execution state, providing operators with confidence scores, live diff rendering, and pipeline visualization.
-  - *Admin Dashboard:* Integrated directly into the main React application at `/admin`, built for observability. It exposes macro-level system metrics, model tracking, token rotation stats, queue depth, and job metrics. Accessing this dashboard requires the backend session cookie created by providing the `ADMIN_SECRET`.
-  
-- **API & Orchestration Layer (FastAPI + Database):** 
-  A high-throughput asynchronous backend powered by FastAPI that acts as the **Single Source of Truth** for the entire system. 
-  - *Why the Monolithic Backend was Replaced:* Originally, CodeSentinel packaged all language runtimes, build tools, and SAST scanners into a single 5.5GB monolithic backend container. This huge image made deploying to cost-effective serverless environments (like Azure Container Apps Free Tier) impossible due to strict 5-minute image pull timeouts. 
-  - *Why SQLite/PostgreSQL was Selected:* SQLite provides robust, persistent job tracking and idempotent state management without the overhead, cost, or complexity of managing a dedicated database service for a lightweight orchestrator in local development. For production deployments, the abstraction layer seamlessly shifts to PostgreSQL to provide robust row-level concurrency locking (`FOR UPDATE`).
-  - *Why Backend is the Single Source of Truth:* The orchestrator tracks the state and broadcasts it via SSE. This ensures that the frontend never has to poll GitHub APIs directly, and the backend maintains authoritative control over ChromaDB, API keys, and job lifecycles.
+- **Frontend Visualization Layer (React + Vite + Tailwind):**
+  React 18.2, Vite 8 and Tailwind CSS 3.4 provide the public landing page and pipeline dashboard. The UI displays per-repository jobs, agent stages, categorized findings, confidence evidence, source diffs, approval requests, capacity waits and PR outcomes. Context/reducer state and custom hooks support authorized snapshot hydration, SSE replay, reconnects, polling fallback, and active-analysis restoration using session storage.
+  - *Admin Dashboard:* Available through the React app and bundled by the API Dockerfile at `/admin`. The API-origin admin route avoids third-party cookie dependency. Protected telemetry uses database-backed sessions, pipeline health and recent worker snapshots (latest 100 jobs), including per-agent reported calls/tokens and cache counters; unavailable per-key usage details are not fabricated.
 
-- **Ephemeral Worker Layer (GitHub Actions):** 
-  - *Why GitHub Actions Worker was Chosen:* We shifted the LangGraph execution and SAST scanning to an ephemeral GitHub Actions worker model triggered via HTTP webhooks. This provides isolated execution environments, zero-maintenance scaling, and seamless telemetry streaming via authenticated HTTP callbacks, completely eliminating the need for complex localized worker infrastructure.
-  - *Agent Mesh (`backend/agents/`)*: A swarm of stateless, specialized agents that execute within the worker process. Each agent acts as a distinct node in the LangGraph, executing heavy scans and posting granular state updates back to the orchestrator via HTTP webhooks.
-  - *Repo Mapper:* Builds a rich architectural map containing API endpoint inventories, database interaction mappings, and service boundary detection via LLM synthesis.
-  - *Dependency Analyzer:* Identifies outdated packages and CVEs (PyPI/npm/Maven/Go).
-  - *Static Analysis:* Scans for vulnerabilities across multiple categories including `security`, `quality` (e.g., duplicate code, long methods), and `performance` (e.g., SQLAlchemy N+1 detection).
-  - *Bug Investigator:* Performs LLM RAG root-cause analysis querying historical fixes.
-  - *Repair Planner:* Formulates fixes & conditionally requests human approval for high-risk operations.
-  - *Code Generator:* Generates precise, AST-aware Search/Replace patches.
-  - *Validator:* Executes an automated build verification step followed by dynamic testing and security reverification.
-  - *Security Verifier:* Re-runs SAST on modified files to verify vulnerabilities are fixed.
-  - *PR Author:* Synthesizes diffs and interactions into a Pull Request for human review.
-  
-- **Intelligent Tooling & Routing (`backend/tools/`):** 
-  The proprietary LLM and operational infrastructure layer. Features a highly optimized `llm_router` capable of dynamic model tiering (fast/cheap vs. slow/reasoning), automatic JSON schema extraction, resilient deterministic Round-Robin credential cycling across multiple distinct unified keys for rate limit load balancing, an integrated scanner runner for executing core SAST tools, a `confidence_calc` engine for weighted pipeline scoring, and a `knowledge_graph` module that builds AST import dependency graphs and detects circular import cycles.
+- **API & Orchestration Layer (FastAPI + Database):**
+  FastAPI is the authoritative control plane for job ingestion, state transitions, worker dispatch, callbacks, approvals and viewer access.
+  - *Why the Monolithic Backend was Replaced:* Heavy repository scanners, language runtimes, builds and tests are separated from the API container. The Python 3.12 API Dockerfile bundles the React admin UI and Chroma embedding model, while worker toolchains live in a separate sandbox image.
+  - *Why SQLite/PostgreSQL was Selected:* SQLite supports development/testing without a separate database. Production requires PostgreSQL via `DATABASE_URL`; database migrations, exclusive SQLite transactions or PostgreSQL row locks support durable concurrent state. Missing production database configuration is an error, not an automatic SQLite fallback.
+  - *Why Backend is the Single Source of Truth:* Ordered events, job snapshots, worker attempts, viewer/approval credentials, admin sessions and shared LLM key state are persisted. SSE replays stored events; in-process notifications provide live updates. The scheduler dispatches eligible jobs and recovers stale attempts. Verified-fix snapshots rehydrate the ChromaDB index if the API filesystem is replaced.
+
+- **Ephemeral Worker Layer (GitHub Actions):**
+  - *Why GitHub Actions Worker was Chosen:* The API invokes `worker.yml` via workflow dispatch, passing repository identity, optional target commit, task ID, backend URL, worker attempt ID and release revision when configured. The worker uses signed callbacks and heartbeats; approval or LLM-capacity pauses persist state and exit, allowing later attempts to reconstruct the checkout and resume. Failures in startup/workflow execution have an authenticated reporting path.
+  - *Agent Mesh (`backend/agents/`):* Nine specialized LangGraph nodes run in the worker; `orchestrator.py` defines entry points and conditional edges. Production sandbox execution requires an immutable digest and a working Docker daemon.
+  - *Repo Mapper:* Clones/checks out the target revision, builds an import/relationship graph and synthesizes an architectural map and localized context.
+  - *Dependency Analyzer:* Reads Python requirements/pyproject, npm manifests/lockfiles, Maven/Gradle, Go and Cargo dependency information; queries OSV and registries and marks unsupported or unverified upgrades for manual review.
+  - *Static Analysis:* Combines language-specific tooling and custom security, quality, performance and functional checks; records scanner coverage and failure evidence.
+  - *Bug Investigator:* Triages findings, preserves their identities, and retrieves verified repair context scoped to the current repository.
+  - *Repair Planner:* Selects actionable repairs and classifies risk; approval is handled by persisted fix/cycle identities and the worker lifecycle.
+  - *Code Generator:* Generates guarded Search/Replace patches, applies deterministic supported repairs and synchronizes existing npm/uv lockfiles with rollback on failure.
+  - *Validator:* Uses project-aware runtime/dependency preparation, syntax checks, applicable build commands and test suites. Distinguishes code failures, infrastructure failures and missing test evidence.
+  - *Security Verifier:* Re-runs the static analysis agent, evaluates surviving/new non-quality findings on changed files, and checks applicable changed dependency manifests.
+  - *PR Author:* Checks GitHub permissions, uses a fresh trusted workspace at the intended base, reapplies patches and computes actual changed files. Rejects unexpected diffs or stale locks, creates reviewable PR descriptions and marks incompletely verified material changes as draft.
+
+- **Intelligent Tooling & Routing (`backend/tools/`):**
+  Groq model tiering, JSON response handling, shared database-backed API-key rotation and budgets, token/caching telemetry, prompt and response cache, localized AST import graphs and context pruning support agent execution. The isolated Git, safe path and sandbox tools enforce repository boundaries. Dedicated runtime and dependency preparation supports ordinary PyPI wheels, compatible Python runtime selection, integrity-checked npm packages from the public registry (without install scripts), lock synchronization and rollback. More complex dependency layouts can require a prepared image or manual review.
 
 ## 5. Data Flow (System Telemetry)
-
-The data flow ensures context is preserved and strictly typed throughout the execution lifecycle.
-1. **Ingestion & Triggering:** A webhook or API call initiates the pipeline. The orchestrator initializes a strictly typed `PipelineState` object containing `repo_url`, `retry_count`, and `confidence_score`.
-2. **Contextual Mapping:** The `repo_mapper` agent builds an LLM-synthesized architectural mapping of the repository, extracting boundaries and relationships.
-3. **Analysis Execution:** The dependency_analyzer agent runs first, followed by the static_analysis agent, both injecting raw findings into the state using external tools (OSV, Bandit, Semgrep, ESLint, Pylint, Flake8, SonarQube (if available), Go Vet, Cargo Clippy) and real-time public registry checks (NPM, PyPI, Maven Central, Go Proxy, and Crates.io).
-4. **LLM Triage & Context Retrieval:** The `bug_investigator` agent queries the ChromaDB Vector Store for historical fixes of similar bugs, filtering out false positives using an LLM.
-5. **Planning & Approval:** The `repair_planner` formulates a patch strategy. If modifications hit sensitive paths (e.g., `auth/`, `db/`), it transitions the pipeline to an `awaiting_approval` state, broadcasting an SSE event and pausing the graph until a `/api/approve/{task_id}` webhook is received. This endpoint is secured using an ephemeral, task-scoped `approval_token` generated during ingestion, ensuring the frontend never requires global administrative credentials.
-6. **Execution Loop:** The `code_generator` executes file I/O to apply patches. The `validator` inspects syntax and test outputs. If tests fail, the graph cycles back. 
-7. **Security Verification Loop:** Post-validation, `security_verifier` executes targeted Semgrep/Bandit scans strictly on modified files. If the original vulnerability rule fires again, the `security_retry_context` is updated and the graph routes back to `code_generator`.
-8. **Commit & PR:** Upon successful validation and security clearance, the `pr_author` synthesizes the diffs and interactions into a comprehensive Pull Request via the PyGithub SDK.
+Context is preserved in the typed `PipelineState` and durable job snapshots with ordered event sequences.
+1. **Ingestion & Triggering:** Analysis requests validate GitHub URLs and optional commit IDs; the API creates a task UUID and view credential for each target and claims an attempt before dispatching `worker.yml`.
+2. **Contextual Mapping:** The worker checks the sandbox, clones the intended revision, constructs the repository knowledge graph, and persists node results. Resume attempts reconstruct repository state, including persisted patches.
+3. **Analysis Execution:** Dependency analysis queries OSV and registry data; static analysis runs applicable scanners (Semgrep, Bandit, Flake8, Pylint, project-aware ESLint, Go Vet, Cargo Clippy, optional SonarQube) plus custom detectors. Failures, timeouts and unavailable scan coverage are recorded.
+4. **LLM Triage & Context Retrieval:** Bug investigation requests verified repair history through a signed, task-scoped API callback. The orchestrator derives repository-scoped ChromaDB context from previously validated durable job snapshots; findings are triaged for repair or manual review.
+5. **Planning & Approval:** High-risk fixes enter `WAITING_FOR_APPROVAL` with authoritative fix and approval-cycle IDs. The authorized viewer issues or recovers an expiring credential; the approval mutation validates those identities and the token. Approval changes the task to `WAITING_FOR_DISPATCH` for a new attempt, while rejection ends it in `NEEDS_REVIEW`.
+6. **Execution Loop:** Code generation patches files, supported dependency manifests and lockfiles. Validator prepares supported runtimes/dependencies, runs applicable builds and test suites, and distinguishes retryable code errors from infrastructure failures. Validation retries are bounded to three; LLM exhaustion can pause the job in `WAITING_FOR_LLM_CAPACITY` until capacity recovers.
+7. **Security Verification Loop:** After passing validation, the verifier calls full static analysis and filters surviving or newly introduced non-quality findings on changed files; applicable manifest changes trigger dependency re-analysis. Separate security retry context/count sends eligible failures back to generation (up to three retries).
+8. **Commit & PR:** A fresh trusted checkout replays valid patch text and checks its actual diff, base commit and required lockfiles. Material changes can produce a regular or draft PR; rejected, empty or unsafe changes may not produce one. The terminal outcome records `COMPLETED`, `NEEDS_REVIEW` or `FAILED` rather than conflating execution with proven remediation.
 
 ## 6. Agent Pipeline Architecture
-
-The LangGraph implementation uses a directed graph with tightly controlled cyclic capabilities for self-healing:
+The LangGraph implementation uses a directed graph with bounded retry loops and durable resume entry points (nine agent nodes):
 
 ```text
-[ START ] 
+[ START / RESUME ]
    │
    ▼
 ( Repo Mapper ) ──► ( Dependency Analyzer ) ──► ( Static Analysis )
@@ -77,20 +75,20 @@ The LangGraph implementation uses a directed graph with tightly controlled cycli
                                                        ▼
                                              ( Repair Planner ) ──► [ High Risk: Await Approval ]
                                                        │                        │
-                                            [Low Risk] │                        │ [Approved]
+                                            [Low Risk] │                        │ [Approved: Redispatch]
                                                        ▼                        ▼
                  ┌◄───────────────────────── ( Code Generator ) ◄┐ ◄────────────┘
                  │                                     │         │
-           [ Validation Failed ]                       ▼         │
+           [ Retryable Validation Failure ]            ▼         │
                  │                               ( Validator )   │
                  └─────────────────────────────────────┤         │
                                                        │         │
                                               [ Validation Passed ]
                                                        │         │
                                                        ▼         │
-                                            ( Security Verifier )┴─ [ Vulnerability Persists ]
+                                            ( Security Verifier )┴─ [ Retryable Findings ]
                                                        │
-                                            [ Security Clean ]
+                                            [ Verified / Retries Exhausted ]
                                                        │
                                                        ▼
                                                 ( PR Author )
@@ -99,57 +97,62 @@ The LangGraph implementation uses a directed graph with tightly controlled cycli
                                                     [ END ]
 ```
 
+A rejected approval ends in `NEEDS_REVIEW`. Unresolvable validation, absent evidence or infrastructure failures route to review/PR handling without claiming verification. If LLM capacity is exhausted, state is persisted and the scheduler can start a fresh attempt; stale worker leases are fenced. The PR author may create a draft for material unverified changes, a regular PR for verified changes, or no PR when changes are absent or unsafe.
+
 ## 7. Feature Catalog & Technical Depth
 
 ### Dynamic Multi-Tier LLM Routing (`llm_router.py`)
-CodeSentinel optimizes cost and latency by routing tasks to appropriately sized models. Structural tasks (mapping, basic extraction) are routed to Tier 1 models (e.g., `openai/gpt-oss-20b`), while complex architectural reasoning and actual code synthesis are routed to Tier 2 models (e.g., `openai/gpt-oss-120b`). A specialized fallback logic utilizes `qwen/qwen3.6-27b` if needed. 
+CodeSentinel routes mapping/basic extraction to Tier 1 (`openai/gpt-oss-20b`) and complex reasoning/generation to Tier 2 (`openai/gpt-oss-120b`), with `qwen/qwen3.6-27b` as the configured fallback. It handles structured JSON responses, token accounting and cached responses. Provider errors and exhausted capacity are tracked and can suspend execution rather than endlessly retrying.
 
 ### Human-in-the-loop Approval Gate
-For maximum safety, `repair_planner.py` uses heuristic `classify_risk` checks. If high-risk changes are detected, the ephemeral worker pauses execution by transitioning the pipeline to an `awaiting_approval` state, persisting this to the orchestrator, and securely terminating. The FastAPI backend streams an `approval_required` SSE event to the React frontend, displaying an Approval Modal. Once the human operator approves via the `/api/approve/{task_id}` REST endpoint, the orchestrator dispatches a new ephemeral worker attempt that hydrates the state and seamlessly resumes the LangGraph execution. This completely eliminates thread deadlocks and long-polling in the orchestrator.
+`repair_planner.py` classifies sensitive repairs through model output and heuristic risk checks. The worker persists pending approval state, the fix and a unique approval-cycle ID, emits an approval event and terminates the attempt. An authorized viewer can issue a 15-minute task/fix/cycle-scoped credential, recover a lost credential with the current identities, and submit a decision. The orchestrator validates token, expiry, identities and state transactionally, invalidates resolved credentials and queues approved work for a fresh worker attempt. Rejected work ends in review. Session storage isolates the frontend credentials by task and cycle; snapshots and SSE restore approval context after reconnects.
 
 ### Code Quality & Performance Scans
-Beyond basic security checks, the `static_analysis.py` agent enforces high structural code quality across 18 specialized scanning modules (8 standard SAST tools and 10 custom modules). Findings are tagged with specific categories (`security`, `quality`, `performance`, `functional`).
-- **Quality & Dead Code:** Enforces thresholds for long methods (50 lines) and duplicate code blocks, identifies circular dependencies via `knowledge_graph`, detects built-in hardcoded secrets, and flags unused functions, classes, and files across Python, JS/TS, HTML, and CSS.
-- **Performance & Leak Detection:** Executes AST matching to detect N+1 query structures in SQLAlchemy, Prisma, Mongoose, Go, Rust, and Java. Identifies memory and resource leaks such as unclosed Python `open()` calls, uncleaned JS/TS event listeners/intervals, Go unclosed resources, and Java unclosed streams.
+`static_analysis.py` combines eight named external tools (Semgrep, Bandit, Flake8, Pylint, project-aware ESLint, Go Vet, Cargo Clippy and optional SonarQube) with specialized custom checks. Sonar scanning is opt-in and requires operator-provided configuration. Findings carry categories such as `security`, `quality`, `performance` and `functional`; coverage is conditional, and scanner failure is not interpreted as an empty clean result.
+- **Quality & Dead Code:** Long-method and duplicate-body checks, circular imports, hardcoded secrets, HTML/CSS quality and conservative unused-code detection across supported languages. Cross-file references and callback usage reduce false-positive dead-code reports.
+- **Performance & Leak Detection:** Heuristics for N+1 patterns in Python/JS/TS/Go/Rust/Java, unclosed resources, uncleaned listeners/timers, and potentially inefficient regular expressions.
+- **Dependency Intelligence:** OSV advisory queries and registry/version checks account for selected lockfile resolutions. Automated upgrade recommendations must have compatible verified candidates; unsupported or unresolved advisories remain visible for manual review. Deterministic fixes address selected known patterns; npm and uv lockfile repair and dependency rollback prevent committing incomplete dependency changes.
 
 ### Pre-Test Build Verification
-Before running dynamic test suites, the `validator.py` agent executes a mandatory build verification step. It intelligently detects the project type (`package.json`, `pom.xml`, `build.gradle`, `pyproject.toml`, `setup.py`) and runs the associated build command (e.g., `npm run build`, `mvn package`, `gradle assemble`, `python -m build`). If the build fails, the pipeline immediately short-circuits back to the `code_generator`, saving valuable compute time that would otherwise be wasted on fundamentally broken syntax.
+`validator.py` checks generated changes and detects applicable project builds (e.g., npm build scripts, Maven, Gradle, Python packaging, Go and Cargo). It prepares supported project Python runtimes and ordinary PyPI wheel dependencies, and uses integrity-checked npm lockfiles to download packages without lifecycle scripts; unavailable or unsupported layouts may require operator-prepared environments. Builds/tests run in the sandbox with network disabled by default. Build failures, suite failures, infrastructure problems and missing test evidence are tracked separately; only retryable application-code failures should consume repair retries. Dependency synchronization failures restore the original dependency files.
 
 ### Targeted Security Retries
-Rather than executing blind fixes, CodeSentinel ensures deterministic proof of remediation. The `security_verifier.py` isolates newly generated patches and runs `semgrep` and `bandit` strictly on modified files. If the patch fails to clear the initial rule ID, the system injects `security_retry_context` back into the graph, feeding the exact tool failure logs back to the `code_generator` for a secondary attempt.
+`security_verifier.py` calls the full static-analysis agent again after successful validation and evaluates surviving or new findings on patched files, excluding quality-only notices. Applicable changed dependency manifests also trigger dependency verification. Scanner failures and unresolved evidence fail verification; structured context is returned to the generator with a separate retry counter. After at most three security retries, the pipeline can report review-required outcomes and draft PRs rather than asserting security clearance.
 
 ### ChromaDB Fix Memory & Confidence Scoring
-CodeSentinel learns from its successes. Using `confidence_calc.py`, the `validator.py` and `pr_author.py` agents calculate a unified 4-part confidence score: `(tests_ratio * 40.0) + (static_clean * 30.0) + (patches_ratio * 20.0) + (chroma_ratio * 10.0)`. Every successfully validated patch is hashed and embedded into a persistent `validated_fixes` ChromaDB collection centrally managed by the orchestrator. Future runs by the `bug_investigator` worker query this persistent vector store via the orchestrator's unified backend REST interface to inject context from previously successful architectural repairs, avoiding stale memory across ephemeral worker lifecycles.
+`confidence_calc.py` computes a weighted 0–100 evidence score: `(tests_ratio * 40) + (static_clean * 30) + (patches_ratio * 20) + (chroma_ratio * 10)`. Passed validation/test evidence, security clearance without failed scanners, latest applied patch attempts and measured retrieval confidence contribute separately. It is not a probability of correctness.
+
+The fix-memory layer admits only material patches with passing executed tests, security verification, no scanner/pipeline failures and a successful PR URL, subject to its record filters. Durable job snapshots are authoritative; the API reconstructs repository-scoped ChromaDB memory on retrieval (up to 20 eligible historical records). The worker requests context through a signed per-task API callback. Failed, unverified or manual-review-only repairs do not qualify as verified history.
 
 ### Dynamic API Key Rotation & Token Budgeting (`llm_router.py`)
-To bypass rate limits and token exhaustion, the system implements a proprietary load-balancer tracking daily token budgets across an array of up to 6 unified API keys directly within the LLM Router. There is no designated "reserve" key; all configured keys operate as a unified credential pool. Upon exhaustion or HTTP 429 errors, the router seamlessly rolls over to the next available key. Qwen is used as a fallback model across the pool when primary models are exhausted.
+The router uses a unified Groq credential pool from `GROQ_API_KEY_1` through `GROQ_API_KEY_6` or comma-separated `GROQ_API_KEY`. `key_dispatcher.py` tracks round-robin selection, daily budgets (default 500,000 tokens per key), usage and rate-limit cooldowns in database-backed state; provider headers inform cooldown tracking. The numbered keys form the primary pool; the dispatcher also supports an optional explicitly configured GROQ_EMERGENCY_KEY when primary keys are exhausted (the standard worker workflow does not supply it). The router tries available keys and configured model tiers/fallback while recording usage. When capacity is exhausted, the worker checkpoints and reports `WAITING_FOR_LLM_CAPACITY`; the scheduler checks readiness before dispatching a new attempt.
 
 ### Server-Sent Events (SSE) Streaming
-To provide a massive leap in User Experience (UX), the FastAPI backend streams LangGraph state transitions directly to the React frontend via SSE. The pipeline execution is completely decoupled into a headless `fastapi.BackgroundTasks` runner generating a unique `task_id`. The UI requests an authenticated, single-use stream capability from `/api/v1/job/{task_id}/stream-capability` and connects to `/api/v1/stream`. Reconnections are gracefully handled via a unified `Last-Event-ID` header (or `last_event_id` query parameter fallback), ensuring the UI instantly hydrates from the exact point of disconnection without dropping events.
+The FastAPI API returns task/view credentials immediately and schedules GitHub workflow dispatch separately from the request. The UI uses a Bearer view token to retrieve the authoritative `/api/v1/job/{task_id}/view` snapshot and mint a single-use SSE capability. It connects to `/api/v1/stream`, replays persisted events using monotonically ordered IDs and the `Last-Event-ID` header or `last_event_id` query parameter, and deduplicates sequences. Live notification is backed by the API process; the frontend obtains a fresh capability on reconnect and polls authorized snapshots when streaming is unavailable. Session storage allows the same viewer to restore the selected task without publishing viewer or approval tokens in the URL.
 
 ## 8. API Design Decisions
-- **Asynchronous Execution:** Long-running AI agents are executed as background tasks within the asynchronous event loop. The `/api/analyze` endpoint immediately returns a `TaskID`, preventing HTTP timeouts.
-- **RESTful + Streaming:** Standard operations utilize REST, while active pipeline execution relies exclusively on SSE for real-time telemetry. This inherently supports strict corporate firewalls better than stateful WebSockets.
-- **Unblocking Mechanisms:** The `/api/approve/{task_id}` webhook interacts directly with the orchestration database. When a human approves, the orchestrator validates the task-scoped capability token (`approval_token`), updates the job status, and triggers a fresh worker dispatch to resume execution.
-- **Admin Authentication:** The React SPA Dashboard (`/admin`) is secured using an HTTP-Only, Secure session cookie (`admin_session`). The `/api/v1/admin/login` endpoint validates the provided secret against the environment's `ADMIN_SECRET` and creates a session trackable in the backend database to secure all subsequent dashboard observability queries.
-- **Worker Authentication:** Ephemeral GitHub Action workers authenticate state updates via strict HMAC SHA-256 signatures (`X-Worker-Signature`) generated with `WORKER_WEBHOOK_SECRET` covering the HTTP method, path, task ID, and timestamp. The system inherently rejects cross-talk via `X-Worker-Attempt-Id` validations.
-- **Transactional Event Consistency:** All state transitions in the orchestrator utilize strict transactional locking (SQLite `BEGIN EXCLUSIVE` or PostgreSQL `FOR UPDATE`). Server-Sent Events (SSE) and worker dispatches are strictly executed *after* a successful database commit, ensuring absolute telemetry consistency between the UI and backend and avoiding split-brain scenarios.
-- **CI/CD Integration Pipeline:** The primary integration mechanism leverages GitHub Webhooks. Configuring a repository webhook to point to the `/v1/webhook/github` endpoint automatically initiates the analysis whenever a PR is opened or a push occurs. It validates the webhook payload via HMAC SHA-256 signature verification and responds by posting a comment on the PR containing a link to the live SSE telemetry stream.
+- **Asynchronous Execution:** `POST /api/v1/analyze` queues work and returns a task ID, view token and task list. FastAPI BackgroundTasks dispatch the workflow, not the AI graph itself. GitHub Actions executes the graph.
+- **RESTful + Streaming:** REST handles ingestion, snapshots, approvals and recovery; authorized SSE carries event history and live updates, with snapshot polling fallback.
+- **Unblocking Mechanisms:** Issue/recover approval token endpoints use Bearer view authorization; `/api/v1/approve/{task_id}` requires decision, token, fix ID and approval-cycle ID. Approved work becomes dispatchable, and terminal jobs can request authorized PR retry.
+- **Admin Authentication:** `/api/v1/admin/login` verifies `ADMIN_SECRET` using constant-time comparison and creates a database-backed HttpOnly session cookie (Secure in production, one-hour lifetime); logout revokes the session. Admin mutations check trusted origins. The bundled API-origin dashboard queries `/api/v1/admin/telemetry` for worker reports and health.
+- **Worker Authentication:** HMAC SHA-256 signs the HTTP method, path, task ID, timestamp, attempt ID, target commit, repository URL and raw body. It validates the timestamp window and active worker identity. Worker-only state, event, heartbeat, exhaustion and fix-memory endpoints enforce attempt fencing.
+- **Transactional Event Consistency:** Database migrations, transaction/row locks, explicit state transition validation, task-scoped credentials and event sequence IDs reduce races. Events are persisted before broadcast; heartbeat and periodic recovery prevent stale workers from continuing authoritative state updates.
+- **CI/CD Integration Pipeline:** Native GitHub webhooks use `/api/v1/webhook/github` with HMAC SHA-256 for push to main/master and opened/synchronized PRs. Alternatively the drop-in Actions template calls `/api/analyze`, returning a submission receipt on PRs rather than publishing restricted live telemetry. Neither path automatically merges changes.
 
 ## 9. Scalability Strategy
-- **Stateless Orchestration & Ephemeral Compute:** LangGraph nodes process state transformations on a `PipelineState` TypedDict within decoupled background workers. This architecture inherently supports massive horizontal scaling because the heavy compute (cloning, building, scanning, LLM generation) is offloaded to independent worker processes, while the orchestrator remains an ultra-lightweight state machine and SSE broadcaster.
-- **Aggressive Caching (`context_cache.py` / `response_cache.py`):** Identical LLM prompts and repository AST structures are cached locally. During repetitive debugging cycles, this prevents redundant network I/O to the LLM provider, drastically reducing pipeline execution time and API costs.
-- **Dependency Structure:** CodeSentinel uniformly pins its orchestration and worker dependencies against the `langchain==0.3.x` ecosystem, guaranteeing absolute consistency between orchestrator-bound database functions and ephemeral worker graphs.
+- **Stateless Orchestration & Ephemeral Compute:** The API persists authoritative state in SQLite (local) or PostgreSQL (required in production); independent worker attempts perform the heavy work. The scheduler recovers stale claims and resumes capacity/approval waits. Live SSE notifications remain process-local, so durable replay and polling are important; the code does not establish unlimited throughput or a distributed live event broker.
+- **Aggressive Caching (`context_cache.py` / `response_cache.py`):** Repository graph/localized context and model-specific prompt responses are cached, with local disk persistence where configured. These caches are worker-local rather than a shared distributed cache. ChromaDB verified-fix memory is reconstructed from durable repository job snapshots.
+- **Dependency Structure:** The API and worker requirements pin LangChain 1.5.0, langchain-core 1.8.0, langchain-openai 1.8.0, langchain-groq 1.1.3 and LangGraph 1.2.21. CI uses Python 3.12 and Node 22.23.5, exercises backend and frontend tests, lint and build, and pulls the production sandbox digest. Separate workflows define Azure deployment, production revision checks, deployed browser/API smoke tests and production diagnostics. This is the configured release/check process, not a guarantee of current live availability.
 
 ## 10. Security Considerations
-- **Execution Environment:** To prevent malicious LLM code generation from executing arbitrary operations on the host SRE server, all untrusted code execution (e.g., running `npm run build` or `python -m build` during the validation phase) strictly executes within memory-bounded, ephemeral Docker sandboxes. These isolated containers operate with dropped capabilities, restricted network access, and read-only filesystems.
-- **Principle of Least Privilege:** GitHub Personal Access Tokens (PATs) used by the `pr_author` agent are strictly scoped to the `repo:write` capability and are designed for rapid rotation.
-- **Air-Gapped Telemetry:** No user source code is ever transmitted via SSE payloads; the system relies heavily on metadata, diff hashes, and rule IDs to stream pipeline progress.
-- **Secret Management & Secure Transport:** API tokens and GitHub credentials are never passed via command-line arguments (which are visible in process logs). Instead, the Git Client intelligently injects credentials using `http.extraheader` directly into isolated subprocess executions.
-- **Strict Input Validation:** All external inputs, specifically target repository URLs, are scrubbed and validated via strict regex allowlists to thwart Server-Side Request Forgery (SSRF) and command injection vectors prior to cloning.
-- **Approval State Integrity:** The orchestration layer strictly fences state mutations. When a job is in a pending human approval state (`WAITING_FOR_APPROVAL`), all generic worker state updates via the webhook are aggressively rejected (`HTTP 409 Conflict`). This guarantees that only cryptographically verifiable human decisions from the authorized frontend can advance the pipeline, mitigating any potential forged worker payloads.
+- **Execution Environment:** Production workers require Docker and an immutable sandbox image digest. Containers use resource/time/output bounds, dropped capabilities, no-new-privileges, read-only root filesystem, temporary storage and offline execution by default. Only required workspaces and prepared dependencies are mounted; the repository mount can be writable. Restricted dependency preparation may contact registries without executing target lifecycle scripts or exposing worker credentials.
+- **Principle of Least Privilege:** Separate API dispatch and worker GitHub credentials should receive only permissions required for workflow dispatch, cloning, branch/fork changes and PR creation. The worker checks token permissions and uses a fresh trusted PR workspace, verifies the base commit and blocks unexpected changes and stale lockfiles.
+- **Scoped Telemetry:** Job views require a hashed-at-rest viewer credential, and short-lived one-time stream capabilities authorize SSE. Telemetry includes analysis findings, patch diffs and diagnostics for an authorized viewer; it is not air-gapped or metadata-only. Source excerpts may also be used during LLM investigation/generation.
+- **Secret Management & Secure Transport:** Git authentication uses isolated subprocess environment configuration (`http.extraHeader`), not credential-bearing remote URLs. Untrusted sandbox commands do not inherit backend/worker secrets. Session cookies, origin checks, access-log capability scrubbing, production webhook secrets and rate limiting provide additional controls.
+- **Strict Input Validation:** Analysis requests validate GitHub HTTPS URLs and optional 7–40 digit hexadecimal commit IDs. Repository tools enforce path/symlink restrictions and disable untrusted Git hooks; structured patch application and trusted-workspace reapplication reject invalid/unexpected modifications.
+- **Approval State Integrity:** Pending approval state and active credential, fix and cycle identities are validated transactionally. Generic worker state changes cannot advance a pending approval; expired and stale credentials/attempts are rejected. HMAC callbacks and active worker leases fence retries. These defenses reduce risk but do not prove the absence of vulnerabilities in the pipeline or generated repairs.
 
 ## 11. Future Roadmap
-1. **Advanced Distributed Tracing:** Expanding the `repo_mapper` to trace vulnerabilities across runtime microservice boundaries via OpenTelemetry integrations, building on top of the already implemented Multi-Repository wildcard execution engine (`github.com/org/*`) and AST `KnowledgeGraph` service boundary mappings.
-2. **IDE Integration:** Exposing the FastAPI backend via a Language Server Protocol (LSP) to allow the LangGraph pipeline to operate directly within VSCode/JetBrains environments.
-3. **Advanced Self-Healing via MCTS:** Implementing Monte Carlo Tree Search (MCTS) within the `validator` loop to explore multiple repair pathways simultaneously, testing competing branches and selecting the one with the highest terminal confidence score.
+1. **Advanced Distributed Tracing:** Explore OpenTelemetry-based runtime vulnerability tracing across microservice boundaries, extending the existing repository-level import graph and bounded multi-repository wildcard execution.
+2. **IDE Integration:** Explore exposing the API through a Language Server Protocol (LSP) integration for VS Code/JetBrains environments.
+3. **Advanced Self-Healing via MCTS:** Explore Monte Carlo Tree Search (MCTS) in the validation loop to compare alternative repair pathways using test and security evidence. The current system uses bounded sequential retries, not MCTS.
