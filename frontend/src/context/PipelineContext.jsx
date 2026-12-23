@@ -12,6 +12,8 @@ const initialState = {
   dependency_findings: [],
   static_findings: [],
   investigated_issues: [],
+  dismissed_findings: [],
+  uninvestigated_findings: [],
   repair_plan: null,
   approval_payload: null,
   patches: [],

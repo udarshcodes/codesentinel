@@ -2,7 +2,8 @@
 
 
 def has_unresolved_advisories(state):
-    return any(issue.get('remediation_mode') == 'manual_review' and
+    # Uninvestigated detections are unresolved, even if all attempted repairs passed.
+    return bool(state.get('uninvestigated_findings')) or any(issue.get('remediation_mode') == 'manual_review' and
                str(issue.get('severity', '')).lower() in {'high', 'critical'}
                for issue in state.get('investigated_issues', []))
 

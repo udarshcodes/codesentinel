@@ -81,11 +81,24 @@ export function reconstructProgress(state) {
   };
 }
 
+// A terminal run with no selected repairs never attempted GitHub publication.
+export function isNoRepairOutcome(state) {
+  return ['COMPLETED', 'NEEDS_REVIEW'].includes(state.status) &&
+    !state.pr_url && !(state.patches || []).length && !(state.repair_plan || []).length &&
+    /^No (automatic repairs|bugs were found|valid code changes)/i.test(state.pr_error || '');
+}
+
 export function getAgentStatus(agentKey, state, flags) {
   const { isCompleted, isActive, isSkipped, isAgentPaused, isAgentError } = flags;
 
   if (isAgentError) return { displayStatus: 'Failed', statusType: 'error' };
   if (isAgentPaused) return { displayStatus: 'Approval required', statusType: 'warning' };
+  if (isNoRepairOutcome(state)) {
+    if (agentKey === 'code_generator') return { displayStatus: 'No Repairs Selected', statusType: 'skipped' };
+    if (agentKey === 'validator' && !state.validation_results?.length) return { displayStatus: 'Not Run', statusType: 'skipped' };
+    if (agentKey === 'security_verifier' && state.security_verified !== true) return { displayStatus: 'Not Run', statusType: 'skipped' };
+    if (agentKey === 'pr_author') return { displayStatus: 'Not Required', statusType: 'skipped' };
+  }
   if (isSkipped) return { displayStatus: 'Skipped', statusType: 'skipped' };
   
   if (isActive) {
@@ -99,6 +112,7 @@ export function getAgentStatus(agentKey, state, flags) {
   }
 
   if (isCompleted) {
+    if (agentKey === 'bug_investigator' && state.uninvestigated_findings?.length) return { displayStatus: 'Review Required', statusType: 'warning' };
     if (agentKey === 'static_analysis' && state.scanners_failed) return { displayStatus: 'Review Required', statusType: 'warning' };
     if (agentKey === 'code_generator' && !(state.patches || []).some(p => p.applied)) return { displayStatus: 'No Changes Applied', statusType: 'warning' };
     if (agentKey === 'validator') {
