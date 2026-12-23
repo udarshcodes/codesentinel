@@ -1,71 +1,10 @@
-import React, { Suspense, useEffect, useRef } from 'react'
 import { ArrowRight } from 'lucide-react'
-import './SceneFallback.css'
-
-const Spline = React.lazy(() => import('@splinetool/react-spline'))
-
-// A CSS animation remains visible while the scene loads or if WebGL is unavailable.
-function SceneFallback() {
-  return (
-    <div className="scene-fallback" aria-hidden="true" data-testid="scene-fallback">
-      {Array.from({ length: 196 }, (_, index) => (
-        <span
-          key={index}
-          className="scene-fallback__tile"
-          style={{ '--tile-delay': `${-((index * 7) % 43) / 5}s` }}
-        />
-      ))}
-    </div>
-  )
-}
-
-// A failing WebGL renderer or scene download must not unmount the landing page.
-class SceneErrorBoundary extends React.Component {
-  state = { failed: false }
-
-  static getDerivedStateFromError() {
-    return { failed: true }
-  }
-
-  render() {
-    return this.state.failed ? <SceneFallback /> : this.props.children
-  }
-}
+import HeroScene from './HeroScene'
 
 export default function Hero() {
-  const splineWrapperRef = useRef(null)
-
-  useEffect(() => {
-    const wrapper = splineWrapperRef.current
-    if (!wrapper) return
-
-    const stopPropagation = (e) => e.stopPropagation()
-
-    // Use native capture phase to intercept wheel/touch events before they reach the Spline canvas
-    wrapper.addEventListener('wheel', stopPropagation, { capture: true })
-    wrapper.addEventListener('touchmove', stopPropagation, { capture: true })
-
-    return () => {
-      wrapper.removeEventListener('wheel', stopPropagation, { capture: true })
-      wrapper.removeEventListener('touchmove', stopPropagation, { capture: true })
-    }
-  }, [])
-
   return (
     <section className="relative w-full min-h-screen flex items-end bg-hero-bg overflow-hidden">
-      {/* Spline 3D Background */}
-      <div className="absolute inset-0" ref={splineWrapperRef}>
-        <SceneErrorBoundary>
-          <Suspense fallback={<SceneFallback />}>
-            <Spline
-              scene="https://prod.spline.design/Slk6b8kz3LRlKiyk/scene.splinecode"
-              className="w-full h-full"
-            >
-              <SceneFallback />
-            </Spline>
-          </Suspense>
-        </SceneErrorBoundary>
-      </div>
+      <HeroScene />
 
       {/* Dark overlay */}
       <div className="absolute inset-0 bg-black/30 z-[1] pointer-events-none" />
