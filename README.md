@@ -68,14 +68,14 @@ The API manages durable jobs and dispatches ephemeral GitHub Actions workers; wo
 ### Frontend
 
 - **React 18.2 & Vite 8:** React UI with a Vite development proxy and static production build; Tailwind CSS 3.4, Lucide icons and a diff viewer.
-- **Tailwind CSS:** Responsive landing page, pipeline dashboard, light/dark theme, category-filtered findings, confidence score, diffs, approval modal, LLM waiting state and PR outcome.
+- **Tailwind CSS:** Responsive landing page, pipeline dashboard, light/dark theme, category-filtered findings, confidence score, diffs, approval modal, LLM waiting state and PR outcome. The landing hero includes an animated 2D fallback when WebGL is unavailable or the 3D scene fails.
 - **Context API & Custom Hooks:** SSE replay, hydration, polling fallback, session restoration and task/cycle-scoped credentials in session storage. The admin dashboard is also served on the API origin for first-party session cookies.
 
 ### Tooling
 
-- **SAST Runners & Analyzers:** Semgrep, Bandit, Flake8, Pylint, project-aware ESLint, Go Vet, Cargo Clippy and opt-in SonarQube. Custom checks cover N+1 patterns, resource leaks, ReDoS, duplicate code, circular dependencies, long methods, conservative dead-code detection, HTML/CSS quality, hardcoded secrets and symlinks. Coverage depends on language, tooling and project configuration; failed or unavailable scans are reported rather than treated as clean.
+- **SAST Runners & Analyzers:** Semgrep, Bandit, Flake8, Pylint, project-aware ESLint, Go Vet, Cargo Clippy and opt-in SonarQube. Custom checks cover N+1 patterns, resource leaks, ReDoS, duplicate code, circular dependencies, long methods, conservative dead-code detection, parsed CSS quality checks, HTML quality, hardcoded secrets and symlinks. CSS unused-class findings are limited to statically analyzable HTML; dynamic frameworks and incomplete coverage disable that heuristic. Coverage depends on language, tooling and project configuration; failed or unavailable scans are reported rather than treated as clean.
 - **Dependency & Registry Checks:** OSV.dev advisory queries and registry lookups across npm, PyPI, Maven Central, Go Proxy and Crates.io; npm lockfile-aware version resolution, Python pyproject/requirements parsing, and compatibility-checked upgrade candidates. Unsupported upgrades remain advisory-only.
-- **Dependency Repair & Validation:** Deterministic supported repairs, npm and uv lockfile synchronization, transactional rollback on dependency failures, trusted runtime preparation, restricted registry dependency resolution, and offline build/test execution.
+- **Dependency Repair & Validation:** Read-only baseline test runs for detected Python, Node.js, Go and Rust projects can map unambiguous failures to local implementation symbols before planning. Validation runs applicable builds and suites in the sandbox, records per-suite results, and distinguishes code failures, missing evidence and infrastructure failures. Deterministic supported repairs, npm and uv lockfile synchronization, transactional rollback on dependency failures, trusted runtime preparation and restricted registry dependency resolution support repair execution.
 - **PyGithub & Git:** Permission checks, fork/branch management and draft/regular PR creation using a separate trusted workspace; reapply patch text, verify base commit, changed files and required lockfiles before pushing.
 - **Pure Python Patch Engine:** Contextual Search/Replace with path checks and structured patch validation; rejects unsafe, ambiguous or invalid changes rather than guaranteeing a successful patch.
 - **LLM & Context:** Groq routing across GPT-OSS-20B, GPT-OSS-120B and Qwen 3.6 27B, shared database-backed key budgets, AST import graph, context pruning, prompt/response caching and verified-fix retrieval.
@@ -220,7 +220,7 @@ npm run dev
 
 Navigate to `http://localhost:5173` to use the app. Running these two processes starts the control plane and interface, not a local LangGraph worker. Full analysis requires the configured GitHub Actions worker and a callback URL reachable from it. The API-hosted `/admin` requires its bundled build; during local development use the frontend's `/admin` route.
 
-Run checks from the repository root with the backend virtual environment active: `python -m pytest backend/tests -q` (sandbox integration requires Docker and the configured image). For the frontend: `cd frontend && npm test && npm run lint && npm run build`. The repository contains 116 backend test modules and 11 frontend test files; CI also includes sandbox verification and production smoke/diagnostics workflows.
+Run checks from the repository root with the backend virtual environment active: `python -m pytest backend/tests -q` (sandbox integration requires Docker and the configured image). For the frontend: `cd frontend && npm test && npm run lint && npm run build`. The repository contains 122 backend test modules and 13 frontend test files; CI also includes sandbox verification and production smoke/diagnostics workflows.
 
 ---
 
@@ -314,7 +314,7 @@ codesentinel/
 │   │   └── pr_author.py         # Trusted Git workspace, material diffs and regular/draft PRs
 │   ├── models/
 │   │   └── pipeline_state.py    # Strictly typed state schema
-│   ├── tests/                   # 116 backend test modules (unit, regression and integration)
+│   ├── tests/                   # 122 backend test modules (unit, regression and integration)
 │   ├── tools/
 │   │   ├── llm_router.py        # Multi-tier LLM routing with token budgets
 │   │   ├── key_dispatcher.py    # Round-robin API key rotation with daily budgets
@@ -327,6 +327,8 @@ codesentinel/
 │   │   ├── safe_repo.py         # Safe filesystem operations for repo access
 │   │   ├── subprocess_runner.py # Async safe subprocess executor
 │   │   ├── sandbox_runner.py    # Docker sandbox execution engine
+│   │   ├── test_evidence.py     # Read-only baseline suites and symbol-grounded failure evidence
+│   │   ├── css_analysis.py      # Parsed, conservative CSS quality checks
 │   │   ├── confidence_calc.py   # Unified 4-part confidence score engine
 │   │   ├── knowledge_graph.py   # AST import dependency graph & circular cycle detector
 │   │   ├── context_cache.py     # In-memory LRU session cache for repo context
