@@ -3,6 +3,19 @@ import { ArrowRight } from 'lucide-react'
 
 const Spline = React.lazy(() => import('@splinetool/react-spline'))
 
+// A failing WebGL renderer or scene download must not unmount the landing page.
+class SceneErrorBoundary extends React.Component {
+  state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children
+  }
+}
+
 export default function Hero() {
   const splineWrapperRef = useRef(null)
 
@@ -26,12 +39,14 @@ export default function Hero() {
     <section className="relative w-full min-h-screen flex items-end bg-hero-bg overflow-hidden">
       {/* Spline 3D Background */}
       <div className="absolute inset-0" ref={splineWrapperRef}>
-        <Suspense fallback={<div className="absolute inset-0 bg-hero-bg" />}>
-          <Spline
-            scene="https://prod.spline.design/Slk6b8kz3LRlKiyk/scene.splinecode"
-            className="w-full h-full"
-          />
-        </Suspense>
+        <SceneErrorBoundary>
+          <Suspense fallback={<div className="absolute inset-0 bg-hero-bg" />}>
+            <Spline
+              scene="https://prod.spline.design/Slk6b8kz3LRlKiyk/scene.splinecode"
+              className="w-full h-full"
+            />
+          </Suspense>
+        </SceneErrorBoundary>
       </div>
 
       {/* Dark overlay */}
