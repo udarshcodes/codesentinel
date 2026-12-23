@@ -77,7 +77,9 @@ export default function FindingsPanel({ state }) {
           remediation: issue.remediation_reason || issue.original_finding?.remediation_reason || issue.remediation || issue.suggested_fix || (issue.remediation_mode === 'manual_review' ? 'This finding requires manual review; no verified automatic repair was applied.' : '')
         })
       })
-    } else {
+    } else if (!(state.dismissed_findings?.length || state.uninvestigated_findings?.length)) {
+      // Classified dismissals and uninvestigated detections are shown separately
+      // in the final summary; don't display them as confirmed defects.
       const rawFindings = [...(state.static_findings || []), ...(state.dependency_findings || [])];
       rawFindings.forEach((f, idx) => {
         const id = f.id !== undefined ? f.id : `raw-${idx}-${f.file}`

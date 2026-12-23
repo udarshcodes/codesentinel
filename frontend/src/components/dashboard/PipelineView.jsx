@@ -36,7 +36,7 @@ export default function PipelineView({ state }) {
     const isAgentError = currentAgent === agentKey && isError
     const { statusType, displayStatus } = getAgentStatus(agentKey, state, { isCompleted, isActive, isSkipped, isAgentPaused, isAgentError });
     
-    if (isCompleted || isAgentError) {
+    if ((isCompleted || isAgentError) && statusType !== "skipped") {
       executedCount++;
     }
     if (displayStatus === 'Verified') {
@@ -52,7 +52,11 @@ export default function PipelineView({ state }) {
     <div className="bg-card border border-border p-6 sm:p-8 w-full max-w-6xl mx-auto mb-8 rounded-[1.5rem] shadow-sm">
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between mb-8 gap-4">
         <h2 className="text-xl font-semibold text-foreground flex items-center gap-3">
-          <Loader2 className={`w-5 h-5 text-primary ${!isError && currentAgent ? 'animate-spin' : ''}`} />
+          {isError ? <ShieldAlert className="w-5 h-5 text-status-error" /> :
+            currentAgent ? <Loader2 className="w-5 h-5 text-primary animate-spin" /> :
+              state.status === 'NEEDS_REVIEW' ? <AlertCircle className="w-5 h-5 text-status-warning" /> :
+                state.status === 'COMPLETED' ? <CheckCircle2 className="w-5 h-5 text-status-success" /> :
+                  <CircleDashed className="w-5 h-5 text-muted-foreground" />}
           Autonomous Agent Mesh
         </h2>
         <div className="flex flex-wrap gap-3 text-xs">
@@ -88,7 +92,7 @@ export default function PipelineView({ state }) {
           } else if (isActive) {
             cardStyle = 'bg-primary/10 border-primary text-primary shadow-[0_0_15px_rgba(139,92,246,0.15)]'
             icon = <Loader2 className="w-5 h-5 animate-spin" />
-          } else if (isSkipped) {
+          } else if (statusType === 'skipped') {
             cardStyle = 'bg-background border-border text-muted-foreground opacity-50'
           }
 

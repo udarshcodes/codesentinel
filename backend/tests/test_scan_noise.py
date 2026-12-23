@@ -54,3 +54,38 @@ async def test_investigation_records_dismissals_and_preserves_critical_scanner_s
     assert len(result['dismissed_findings']) == 1
     assert result['investigated_issues'][0]['severity'] == 'critical'
     assert result['investigated_issues'][0]['id'] == 1
+
+
+@pytest.mark.asyncio
+async def test_every_raw_finding_has_a_recorded_outcome(tmp_path):
+    from unittest.mock import AsyncMock
+    from tools.pipeline_outcome import pipeline_outcome
+    from agents.repair_planner import agent_repair_planner
+    findings = [
+        {"file": "app.py", "issue": "Public placeholder"},
+        {"file": "app.py", "issue": "Unusable response"},
+        {"file": "app.py", "issue": "Failed request"},
+        {"file": "style.css", "issue": "Quality advisory", "tool": "css_quality_checker"},
+    ]
+    responses = [{"decision": "dismiss", "reason": "Public placeholder"}, {}, RuntimeError("provider failure")]
+    with patch("agents.bug_investigator.GROQ_API_KEYS", ["test"]), \
+         patch("agents.bug_investigator.query_codebase", return_value=[]), \
+         patch("agents.bug_investigator.retrieve_worker_memory", new=AsyncMock(return_value={})), \
+         patch("agents.bug_investigator.invoke_llm", side_effect=responses):
+        result = await agent_bug_investigator({"repo_local_path": str(tmp_path), "static_findings": findings})
+    assert [item["finding_index"] for item in result["dismissed_findings"]] == [0]
+    assert [item["finding_index"] for item in result["uninvestigated_findings"]] == [1, 2]
+    assert [item["id"] for item in result["investigated_issues"]] == [3]
+    plan = await agent_repair_planner(result)
+    assert not plan["repair_plan"]
+    assert "could not be investigated" in plan["pr_error"]
+    assert pipeline_outcome({**result, **plan}) == "NEEDS_REVIEW"
+
+
+@pytest.mark.asyncio
+async def test_missing_credentials_do_not_silently_drop_findings(tmp_path):
+    findings = [{"issue": "Needs investigation"}, {"issue": "CSS quality", "tool": "css_quality_checker"}]
+    with patch("agents.bug_investigator.GROQ_API_KEYS", []):
+        result = await agent_bug_investigator({"repo_local_path": str(tmp_path), "static_findings": findings})
+    assert result["uninvestigated_findings"][0]["finding"] == findings[0]
+    assert result["investigated_issues"][0]["original_finding"] == findings[1]

@@ -116,3 +116,32 @@ it('keeps unpatched critical dependencies in the review filter and shows the act
   expect(screen.getByText('No compatible clean release exists.')).toBeTruthy();
   expect(screen.queryByText(/A newer version alone/)).toBeNull();
 });
+
+it('accounts for dismissed and uninvestigated findings and shows no fix confidence when no patches exist', () => {
+  render(<PRSummary state={{status:'NEEDS_REVIEW', patches:[], repair_plan:[], confidence_score:0,
+    pr_error:'No automatic repairs selected; some findings could not be investigated and require manual review.',
+    static_findings:[{issue:'Placeholder'}, {issue:'Unresolved scan'}],
+    dismissed_findings:[{finding:{issue:'Placeholder'}, reason:'Public information'}],
+    uninvestigated_findings:[{finding:{issue:'Unresolved scan'}, reason:'Invalid response'}]}} />);
+  expect(screen.getByText('N/A')).toBeTruthy();
+  expect(screen.queryByText('0.0')).toBeNull();
+  expect(screen.getAllByText('Not Run')).toHaveLength(2);
+  expect(screen.getByText('Dismissed findings (1)')).toBeTruthy();
+  expect(screen.getByText('Uninvestigated findings — manual review required (1)')).toBeTruthy();
+  expect(screen.getByText('Invalid response')).toBeTruthy();
+  expect(screen.queryByText('Unaccounted Detections:')).toBeNull();
+});
+
+it('does not show dismissed raw findings as active findings', () => {
+  const {container} = render(<FindingsPanel state={{status:'COMPLETED',
+    static_findings:[{issue:'Dismissed placeholder'}], investigated_issues:[],
+    dismissed_findings:[{finding:{issue:'Dismissed placeholder'},reason:'Public information'}]}} />);
+  expect(container.textContent).toBe('');
+});
+
+it('distinguishes rejected patch attempts from a GitHub publication failure', () => {
+  render(<PRSummary state={{status:'NEEDS_REVIEW', patches:[{file:'app.py', applied:false}],
+    confidence_score:0, pr_error:'No valid code changes were generated: all patch attempts were rejected.'}} />);
+  expect(screen.getAllByText('No publishable changes').length).toBeGreaterThan(0);
+  expect(screen.queryByText('Pull Request Generation Failed')).toBeNull();
+});

@@ -10,6 +10,7 @@ from models.pipeline_state import PipelineState
 from tools.sandbox_runner import run_sandboxed_subprocess
 from tools.safe_repo import safe_walk, safe_read_text, safe_path_exists
 from tools.eslint_scan import scanner_path, scan_eslint_projects
+from tools.css_analysis import analyze_css, css_dead_class_check_available
 
 
 def _scanner_execution_failed(result):
@@ -859,52 +860,14 @@ async def agent_static_analysis(state: PipelineState):
                                 break
                 except Exception:
                     pass
-            elif file.endswith(".css"):
-                file_path = os.path.join(root, file)
-                try:
-                    content = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000)
-                    rel_path = os.path.relpath(file_path, repo_local_path).replace(
-                        "\\", "/"
-                    )
-                    important_count = content.count("!important")
-                    if important_count > 5:
-                        findings.append(
-                            {
-                                "file": rel_path,
-                                "issue": f"Excessive use of '!important' ({important_count} occurrences). This indicates specificity issues and makes CSS harder to maintain.",
-                                "tool": "css_quality_checker",
-                                "severity": "MEDIUM",
-                                "line": 1,
-                                "category": "quality",
-                            }
-                        )
-                    selector_pattern = re.compile(
-                        r"^([^{/\n@][^{]*?)\s*\{", re.MULTILINE
-                    )
-                    selectors = [
-                        m.group(1).strip() for m in selector_pattern.finditer(content)
-                    ]
-                    seen_selectors = {}
-                    for sel in selectors:
-                        if sel in seen_selectors:
-                            findings.append(
-                                {
-                                    "file": rel_path,
-                                    "issue": f"Duplicate CSS selector '{sel}' found. Consider merging rules to reduce redundancy.",
-                                    "tool": "css_quality_checker",
-                                    "severity": "LOW",
-                                    "line": 1,
-                                    "category": "quality",
-                                }
-                            )
-                            break
-                        seen_selectors[sel] = True
-                except Exception:
-                    pass
 
     # ── 16. Dead Code Detection (unused functions / classes / files) ──────
     all_repo_sources: dict[str, str] = {}
-    for root_dir, dirs, fnames, _ in safe_walk(repo_local_path):
+    css_source_paths = []
+    css_sources_incomplete = False
+    for root_dir, dirs, fnames, symlinks in safe_walk(repo_local_path):
+        if symlinks:
+            css_sources_incomplete = True
         dirs[:] = [
             d
             for d in dirs
@@ -923,6 +886,7 @@ async def agent_static_analysis(state: PipelineState):
             )
         ]
         for fname in fnames:
+            css_source_paths.append(os.path.relpath(os.path.join(root_dir, fname), repo_local_path))
             if fname.endswith(
                 (
                     ".py",
@@ -934,6 +898,7 @@ async def agent_static_analysis(state: PipelineState):
                     ".java",
                     ".rs",
                     ".html",
+                    ".htm",
                     ".css",
                 )
             ):
@@ -941,8 +906,10 @@ async def agent_static_analysis(state: PipelineState):
                 rel_path = os.path.relpath(fpath, repo_local_path).replace("\\", "/")
                 try:
                     all_repo_sources[rel_path] = safe_read_text(repo_local_path, os.path.relpath(fpath, repo_local_path).replace("\\", "/"), encoding="utf-8", errors="ignore", max_bytes=500000)
+                    if len(all_repo_sources[rel_path]) >= 500000:
+                        css_sources_incomplete = True
                 except Exception:
-                    pass
+                    css_sources_incomplete = True
 
     # A function imported by another module, accessed as module.function, or
     # registered as a callback is not dead merely because its own file never
@@ -1122,38 +1089,24 @@ async def agent_static_analysis(state: PipelineState):
             except Exception:
                 pass
 
-    # HTML/CSS Unused Class Detection
-    used_css_classes: set[str] = set()
-    for rel_path, source in all_repo_sources.items():
-        if rel_path.endswith((".html", ".jsx", ".tsx", ".js")):
-            for m in re.finditer(
-                r'class(?:Name)?=["\']([^"\']+)["\']', source, re.IGNORECASE
-            ):
-                for cls in m.group(1).split():
-                    used_css_classes.add(cls)
-
-    for rel_path, source in all_repo_sources.items():
-        # JavaScript can generate class names at runtime; literal matching is insufficient.
-        if rel_path.endswith(".css") and not any(
-            name.endswith((".js", ".jsx", ".ts", ".tsx")) for name in all_repo_sources
-        ):
-            lines = source.splitlines()
-            for i, line in enumerate(lines, 1):
-                for m in re.finditer(r"\.([a-zA-Z0-9_-]+)\s*\{", line):
-                    cls_name = m.group(1)
-                    if cls_name not in used_css_classes and not cls_name.startswith(
-                        (":", "root")
-                    ):
-                        findings.append(
-                            {
-                                "file": rel_path,
-                                "issue": f"CSS class '.{cls_name}' appears to be unused (dead code). Consider removing it.",
-                                "tool": "dead_code_detector",
-                                "severity": "LOW",
-                                "line": i,
-                                "category": "quality",
-                            }
-                        )
+    # CSS parsing and static-only unused class advisories. Runtime-generated
+    # markup (including Dash Python components) cannot be proven unused.
+    css_sources = {path: source for path, source in all_repo_sources.items() if path.endswith(".css")}
+    if css_sources:
+        can_check_unused = css_dead_class_check_available(all_repo_sources, css_source_paths, css_sources_incomplete)
+        references = None
+        if can_check_unused:
+            references = set()
+            for path, source in all_repo_sources.items():
+                if not path.endswith(".css"):
+                    references.update(re.findall(r"[-\w]+", source))
+        else:
+            scanner_notes.append("Unused CSS class checks were skipped: runtime-generated markup or incomplete static HTML coverage makes non-use uncertain.")
+        for path, source in css_sources.items():
+            try:
+                findings.extend(analyze_css(path, source, references=references))
+            except (ValueError, RecursionError):
+                scanner_notes.append(f"CSS quality checks could not parse {path}; review manually.")
 
     # Whole-Repository Dead File Detection
     entrypoint_names = {
@@ -1473,6 +1426,8 @@ async def agent_static_analysis(state: PipelineState):
     seen = set()
     for f in findings:
         key = f"{f['file']}:{f['line']}:{f['tool']}"
+        if f["file"].endswith(".css") and f["tool"] in {"css_quality_checker", "dead_code_detector"}:
+            key += ":" + f["issue"]
         if key not in seen:
             seen.add(key)
             deduped_findings.append(f)

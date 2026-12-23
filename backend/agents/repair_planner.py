@@ -14,7 +14,13 @@ async def agent_repair_planner(state: PipelineState):
     investigated_issues = [issue for issue in investigated_issues if issue.get("remediation_mode") != "manual_review" and issue.get("original_finding", {}).get("tool") not in advisory_only]
 
     if not investigated_issues:
-        return {"repair_plan": [], "awaiting_approval": False, "pr_error": "No automatic repairs selected; advisory findings require manual review."}
+        if state.get("uninvestigated_findings"):
+            reason = "No automatic repairs selected; some findings could not be investigated and require manual review."
+        elif state.get("investigated_issues"):
+            reason = "No automatic repairs selected; advisory findings require manual review."
+        else:
+            reason = "No automatic repairs selected; no actionable findings were identified."
+        return {"repair_plan": [], "awaiting_approval": False, "pr_error": reason}
     if not GROQ_API_KEYS:
         return {"repair_plan": [], "awaiting_approval": False, "pr_error": "No configured LLM credentials are available for repair planning."}
 

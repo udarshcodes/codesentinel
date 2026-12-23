@@ -54,6 +54,7 @@ export function usePipeline(taskId) {
             patches: stateData.pipeline_state?.patches || [],
             material_files: stateData.pipeline_state?.material_files,
             dismissed_findings: stateData.pipeline_state?.dismissed_findings || [],
+            uninvestigated_findings: stateData.pipeline_state?.uninvestigated_findings || [],
             validation_results: stateData.pipeline_state?.validation_results || [],
             security_verification: stateData.pipeline_state?.security_verification,
             scanner_notes: stateData.pipeline_state?.scanner_notes || [],

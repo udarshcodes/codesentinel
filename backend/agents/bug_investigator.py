@@ -23,6 +23,7 @@ async def agent_bug_investigator(state: PipelineState):
     all_findings = static_findings + dependency_findings
     investigated_issues = []
     dismissed_findings = []
+    uninvestigated_findings = []
     
     rag_task = context_cache.get(repo_url, "rag_task")
     if rag_task:
@@ -39,8 +40,8 @@ async def agent_bug_investigator(state: PipelineState):
     else:
         print(f"[BugInvestigator] Repository RAG UNAVAILABLE or failed: {rag_status.get('error', 'Not indexed')}")
 
-    if not GROQ_API_KEYS:
-        return {"investigated_issues": investigated_issues, "dismissed_findings": dismissed_findings, "rag_status": rag_status}
+    if not all_findings and not GROQ_API_KEYS:
+        return {"investigated_issues": [], "dismissed_findings": [], "uninvestigated_findings": [], "rag_status": rag_status}
 
     if not all_findings:
         print("No static findings, falling back to deep LLM code review...")
@@ -110,7 +111,7 @@ If no bugs, return: {{"found": false}}"""
                     raise
                 print(f"Error in deep review: {e}")
 
-        return {"investigated_issues": investigated_issues, "dismissed_findings": dismissed_findings, "rag_status": rag_status}
+        return {"investigated_issues": investigated_issues, "dismissed_findings": dismissed_findings, "uninvestigated_findings": uninvestigated_findings, "rag_status": rag_status}
 
     for idx, finding in enumerate(all_findings):
         issue_desc = finding.get("issue", str(finding))
@@ -126,6 +127,11 @@ If no bugs, return: {{"found": false}}"""
                                          "category": "dependency" if finding.get("package") else "quality",
                                          "affected_files": [file_path], "original_finding": finding,
                                          "remediation_mode": "manual_review"})
+            continue
+
+        if not GROQ_API_KEYS:
+            uninvestigated_findings.append({"finding_index": idx, "finding": finding,
+                                            "reason": "No configured LLM credentials for investigation."})
             continue
 
         file_content = ""
@@ -211,8 +217,16 @@ Return ONLY valid JSON: {{"id": {idx}, "description": "...", "root_cause": "..."
                 expect_json=True,
             )
             if isinstance(issue_data, dict) and not issue_data.get("error"):
-                if issue_data.get("decision") == "dismiss" and issue_data.get("reason", "").strip():
-                    dismissed_findings.append({"finding": finding, "reason": issue_data["reason"]})
+                if issue_data.get("decision") == "dismiss":
+                    if isinstance(issue_data.get("reason"), str) and issue_data["reason"].strip():
+                        dismissed_findings.append({"finding_index": idx, "finding": finding, "reason": issue_data["reason"]})
+                    else:
+                        uninvestigated_findings.append({"finding_index": idx, "finding": finding,
+                                                        "reason": "Dismissal did not include supporting evidence."})
+                    continue
+                if not isinstance(issue_data.get("description"), str) or not issue_data["description"].strip():
+                    uninvestigated_findings.append({"finding_index": idx, "finding": finding,
+                                                    "reason": "Investigation returned no usable finding description."})
                     continue
                 issue_data["original_finding"] = finding
                 issue_data["id"] = idx
@@ -221,9 +235,14 @@ Return ONLY valid JSON: {{"id": {idx}, "description": "...", "root_cause": "..."
                 if levels.get(original_severity, 0) > levels.get(str(issue_data.get("severity", "low")).lower(), 0):
                     issue_data["severity"] = {2: "medium", 3: "high", 4: "critical"}.get(levels[original_severity], original_severity)
                 investigated_issues.append(issue_data)
+            else:
+                uninvestigated_findings.append({"finding_index": idx, "finding": finding,
+                                                "reason": "Investigation returned an invalid or unsuccessful response."})
         except Exception as e:
             if isinstance(e, LLMExhaustionError):
                 raise
             print(f"Error investigating issue {idx}: {e}")
+            uninvestigated_findings.append({"finding_index": idx, "finding": finding,
+                                            "reason": "Investigation could not be completed."})
 
-    return {"investigated_issues": investigated_issues, "dismissed_findings": dismissed_findings, "rag_status": rag_status}
+    return {"investigated_issues": investigated_issues, "dismissed_findings": dismissed_findings, "uninvestigated_findings": uninvestigated_findings, "rag_status": rag_status}

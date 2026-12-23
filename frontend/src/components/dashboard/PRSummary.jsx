@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import ConfidenceScore from './ConfidenceScore'
+import { isNoRepairOutcome } from '../../utils/pipelineProgress'
 import { credentialStore } from '../../services/credentialStore'
 import { CheckCircle2, XCircle, GitPullRequest, AlertTriangle, ShieldCheck, Beaker, RefreshCw } from 'lucide-react'
 
@@ -15,6 +16,9 @@ export default function PRSummary({ state }) {
 
   const totalFindings = (state.dependency_findings?.length || 0) + (state.static_findings?.length || 0);
   const remediationCandidates = state.investigated_issues?.length || 0;
+  const dismissed = state.dismissed_findings || [];
+  const uninvestigated = state.uninvestigated_findings || [];
+  const unaccounted = Math.max(0, totalFindings - remediationCandidates - dismissed.length - uninvestigated.length);
   const patchesGenerated = state.patches?.length || 0;
   const patchesApplied = state.patches?.filter(p => p.applied)?.length || 0;
   const patchesRejected = state.patches?.filter(p => p.applied === false)?.length || 0;
@@ -29,8 +33,10 @@ export default function PRSummary({ state }) {
   const allTestsPassed = validationRan && validationResults.at(-1).passed === true && validationResults.at(-1).tests_executed !== false;
   
   const securityVerified = state.security_verified === true;
-  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true;
-  const noAutomaticChanges = patchesGenerated === 0 && /^No (automatic repairs|bugs were found|valid code changes)/i.test(pr_error || '');
+  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0;
+  const noAutomaticChanges = isNoRepairOutcome(state);
+  const noPublishableChanges = !pr_url && /^No valid code changes/i.test(pr_error || '');
+  const publicationNotNeeded = noAutomaticChanges || noPublishableChanges;
 
   let title = "Analysis Complete";
   let description = "CodeSentinel has finished the analysis and remediation pipeline.";
@@ -45,6 +51,11 @@ export default function PRSummary({ state }) {
     Icon = XCircle;
   } else if (noAutomaticChanges) {
     title = "Analysis complete — no automatic changes";
+    description = pr_error;
+    isWarning = true;
+    Icon = AlertTriangle;
+  } else if (noPublishableChanges) {
+    title = "No publishable changes";
     description = pr_error;
     isWarning = true;
     Icon = AlertTriangle;
@@ -65,7 +76,7 @@ export default function PRSummary({ state }) {
   const borderClass = isError ? 'border-[#EF4444]/30' : (isWarning ? 'border-[#F59E0B]/30' : 'border-[#22C55E]/30');
 
   const validationStatus = validationResults.at(-1)?.infrastructure_error ? "Environment Unavailable" : validationRan ? (allTestsPassed ? "Verified" : "Review Required") : "Not Run";
-  const securityStatus = securityVerified ? "Verified" : "Review Required";
+  const securityStatus = securityVerified ? "Verified" : publicationNotNeeded && !validationRan ? "Not Run" : "Review Required";
 
   const handleRetryPR = async () => {
     setIsRetrying(true);
@@ -104,7 +115,13 @@ export default function PRSummary({ state }) {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
-        {confidence_score !== undefined && confidence_score !== null && (
+        {patchesGenerated === 0 ? (
+          <div className="bg-card border border-border p-6 rounded-2xl flex flex-col justify-center">
+            <h3 className="text-sm font-medium text-muted-foreground uppercase tracking-wider mb-2">Aggregate Fix Confidence</h3>
+            <div className="text-3xl font-bold text-foreground">N/A</div>
+            <p className="text-sm text-muted-foreground mt-2">No patch attempts to evaluate.</p>
+          </div>
+        ) : confidence_score !== undefined && confidence_score !== null && (
           <ConfidenceScore score={confidence_score} />
         )}
         
@@ -116,6 +133,14 @@ export default function PRSummary({ state }) {
 
             <div className="text-muted-foreground">Investigated Findings:</div>
             <div className="font-medium text-foreground">{remediationCandidates}</div>
+            <div className="text-muted-foreground">Dismissed Findings:</div>
+            <div className="font-medium text-foreground">{dismissed.length}</div>
+            <div className="text-muted-foreground">Uninvestigated Findings:</div>
+            <div className="font-medium text-foreground">{uninvestigated.length}</div>
+            {unaccounted > 0 && <>
+              <div className="text-muted-foreground">Unaccounted Detections:</div>
+              <div className="font-medium text-status-warning">{unaccounted}</div>
+            </>}
             <div className="text-muted-foreground">Automatic Repair Plan:</div>
             <div className="font-medium text-foreground">{state.repair_plan?.length || 0}</div>
             <div className="text-muted-foreground">Advisory Findings:</div>
@@ -136,6 +161,23 @@ export default function PRSummary({ state }) {
         </div>
       </div>
 
+      {unaccounted > 0 && (
+        <p className="text-sm text-status-warning mb-6">Some detections have no recorded investigation outcome. Rerun the analysis to reconcile them; do not treat them as dismissed.</p>
+      )}
+      {[['Dismissed findings', dismissed], ['Uninvestigated findings — manual review required', uninvestigated]].map(([label, entries]) => entries.length > 0 && (
+        <details key={label} className="bg-background rounded-xl p-6 border border-border mb-6">
+          <summary className="cursor-pointer font-medium">{label} ({entries.length})</summary>
+          <ul className="mt-3 space-y-3">
+            {entries.map((entry, index) => (
+              <li key={entry.finding_index ?? index} className="text-sm border-t border-border pt-3 break-words">
+                <p className="font-medium">{entry.finding?.issue || 'Reported finding'}</p>
+                <p className="text-xs text-muted-foreground">{entry.finding?.file || 'Unknown file'}{entry.finding?.line ? `:${entry.finding.line}` : ''}</p>
+                <p className="text-muted-foreground mt-1">{entry.reason}</p>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ))}
       {state.scanner_notes?.length > 0 && (
         <div className="bg-secondary/20 rounded-xl p-6 border border-border mb-6">
           <h3 className="text-sm font-medium mb-2">Scan Coverage</h3>
@@ -157,7 +199,7 @@ export default function PRSummary({ state }) {
               <div className="text-xs opacity-80 mt-1">{validationStatus}</div>
             </div>
           </div>
-          <div className={`p-4 rounded-lg border flex items-start gap-3 ${securityStatus === 'Verified' ? 'bg-[#22C55E]/5 border-[#22C55E]/20 text-status-success' : 'bg-[#F59E0B]/5 border-[#F59E0B]/20 text-status-warning'}`}>
+          <div className={`p-4 rounded-lg border flex items-start gap-3 ${securityStatus === 'Verified' ? 'bg-[#22C55E]/5 border-[#22C55E]/20 text-status-success' : securityStatus === 'Not Run' ? 'bg-muted border-border text-muted-foreground' : 'bg-[#F59E0B]/5 border-[#F59E0B]/20 text-status-warning'}`}>
             <ShieldCheck className="w-5 h-5 shrink-0 mt-0.5" />
             <div>
               <div className="font-semibold text-sm">Security Verification</div>
@@ -199,7 +241,7 @@ export default function PRSummary({ state }) {
             <p className="text-sm text-muted-foreground mb-4">
               {description}
             </p>
-            {pr_error && !noAutomaticChanges && (
+            {pr_error && !publicationNotNeeded && (
               <div className="bg-[#EF4444]/5 rounded-lg p-4 mb-4 border border-[#EF4444]/20">
                 <p className="font-mono text-sm text-status-error whitespace-pre-wrap">{pr_error}</p>
               </div>
@@ -211,7 +253,7 @@ export default function PRSummary({ state }) {
             )}
             
             {requiresNewAnalysis && <p className="text-sm text-muted-foreground">This saved run has invalid patch history. Use Back to Home to start a new analysis; retrying publication cannot reconstruct these changes.</p>}
-            {pr_error && patchesApplied > 0 && !requiresNewAnalysis && (
+            {pr_error && !publicationNotNeeded && patchesApplied > 0 && !requiresNewAnalysis && (
               <div className="mt-4 flex flex-col gap-2">
                 <button
                   onClick={handleRetryPR}

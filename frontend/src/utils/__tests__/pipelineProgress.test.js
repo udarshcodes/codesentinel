@@ -155,3 +155,21 @@ describe('verification evidence', () => {
     expect(getAgentStatus('pr_author', { pr_url: 'https://github.com/a/b/pull/1', status: 'COMPLETED' }, done).displayStatus).toBe('Draft Created');
   });
 });
+
+describe('no automatic repairs selected', () => {
+  const done = { isCompleted: true };
+  const state = {status: 'COMPLETED', patches: [], repair_plan: [],
+    pr_error: 'No automatic repairs selected; advisory findings require manual review.'};
+  it('reports skipped repair, validation and publication rather than errors', () => {
+    expect(getAgentStatus('code_generator', state, done).displayStatus).toBe('No Repairs Selected');
+    expect(getAgentStatus('validator', state, done).displayStatus).toBe('Not Run');
+    expect(getAgentStatus('security_verifier', state, { isSkipped: true }).displayStatus).toBe('Not Run');
+    expect(getAgentStatus('pr_author', state, done).displayStatus).toBe('Not Required');
+  });
+  it('preserves genuine publication failures', () => {
+    expect(getAgentStatus('pr_author', {...state, pr_error: 'GitHub push failed', patches: [{applied: true}]}, done).displayStatus).toBe('Creation Failed');
+  });
+  it('does not mark investigations with unresolved detections completed successfully', () => {
+    expect(getAgentStatus('bug_investigator', {...state, uninvestigated_findings: [{}]}, done).statusType).toBe('warning');
+  });
+});

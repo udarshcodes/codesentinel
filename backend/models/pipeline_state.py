@@ -12,6 +12,7 @@ class PipelineState(TypedDict, total=False):
     scanner_notes: NotRequired[list]
     investigated_issues: list
     dismissed_findings: NotRequired[list]
+    uninvestigated_findings: NotRequired[list]
     rag_confidence_score: NotRequired[float]
     repair_plan: list
     patches: list
