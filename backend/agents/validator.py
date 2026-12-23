@@ -413,14 +413,14 @@ async def agent_validator(state: PipelineState):
     test_logs = ""
     suite_failed = False
     test_suites = []
-    python_failure_logs = []
+    suite_failure_logs = []
     if not build_passed:
         test_logs = "Tests skipped due to build failure. Validation failed."
     else:
         # Discover actual project manifests and Python tests independently of
         # the model's single-framework suggestion. Every recognized project
         # gets a full test command; a hint cannot suppress another ecosystem.
-        from tools.test_evidence import has_python_tests
+        from tools.test_evidence import has_python_tests, bounded_diagnostics
         suites = []
         if any(safe_path_exists(repo_local_path, path) for path in ("pyproject.toml", "setup.py", "requirements.txt")) or has_python_tests(repo_local_path):
             suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no"], repo_local_path))
@@ -467,21 +467,33 @@ async def agent_validator(state: PipelineState):
             if label == "Rust" and re.search(r"\b[1-9]\d* passed\b", output):
                 no_tests = False
             effective_status = "NO_TESTS" if no_tests and (status == "SUCCESS" or res.get("returncode") == 5) else status
+            if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", output):
+                effective_status = "UNAVAILABLE"
             test_suites.append({"name": label, "status": effective_status,
-                                "logs": output[-6000:]})
-            test_logs += f"\n[{label} Test Results: {effective_status}]\n{output[-6000:]}\n"
+                                "logs": bounded_diagnostics(output)})
+            test_logs += f"\n[{label} Test Results: {effective_status}]\n{bounded_diagnostics(output)}\n"
             if effective_status not in {"SUCCESS", "NO_TESTS"}:
                 suite_failed = True
                 all_passed = False
-                if label == "Python" or "pytest" in cmd:
-                    python_failure_logs.append(output)
+                suite_failure_logs.append(("Python" if "pytest" in cmd else label, output))
         if not suites:
             test_logs += "\nNo recognized test frameworks found to execute.\n"
 
     investigated_issues = state.get("investigated_issues", [])
-    from tools.test_evidence import failed_patch_ids
-    for failure in python_failure_logs:
-        failed_issue_ids.extend(failed_patch_ids(repo_local_path, failure, latest_attempts.values(), investigated_issues))
+    from tools.test_evidence import failed_patch_ids, suite_failure_targets, bounded_diagnostics
+    issue_failure_context = {}
+    for label, failure in suite_failure_logs:
+        ids = failed_patch_ids(repo_local_path, failure, latest_attempts.values(), investigated_issues, suite=label)
+        failed_issue_ids.extend(ids)
+        targets = suite_failure_targets(repo_local_path, failure, suite=label)
+        for issue_id in ids:
+            issue = next((item for item in investigated_issues if str(item.get("id")) == str(issue_id)), {})
+            finding = issue.get("original_finding", {})
+            symbol = (finding.get("test_evidence") or {}).get("symbol") or finding.get("symbol")
+            file = next((patch.get("file") for patch in latest_attempts.values() if patch.get("patch_id") == issue_id), None)
+            relevant = [target for target in targets if target["file"] == file and (not symbol or target["symbol"] == symbol)]
+            if relevant:
+                issue_failure_context.setdefault(issue_id, []).append(f"[{label}] " + json.dumps(relevant)[:8000])
     # Syntax/build and test evidence can overlap. Do not attribute an unrelated
     # suite failure to whichever file happened to be the last patch.
     failed_issue_ids = list(dict.fromkeys(i for i in failed_issue_ids if i is not None))
@@ -496,7 +508,9 @@ async def agent_validator(state: PipelineState):
         for issue_id in failed_issue_ids:
             key = issue_id if issue_id in touched_symbols else str(issue_id)
             if key in touched_symbols:
-                touched_symbols[key] = {**touched_symbols[key], "last_failure_reason": failure_summary[-12000:]}
+                details = "\n".join(issue_failure_context.get(issue_id, []))
+                touched_symbols[key] = {**touched_symbols[key], "last_failure_reason":
+                                        details + "\n" + bounded_diagnostics(failure_summary, 4000) if details else bounded_diagnostics(failure_summary, 12000)}
         retry_count += 1
         unresolvable = retry_count >= 3
         if unresolvable:

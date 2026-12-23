@@ -109,7 +109,7 @@ async def agent_code_generator(state: PipelineState):
         if affected:
             target_file = affected[0]
             # Test evidence is a contract to preserve, not a repair target.
-            from tools.test_evidence import is_test_file
+            from tools.test_evidence import is_test_file, protected_inline_tests_changed
             if is_test_file(target_file):
                 continue
             if target_file in state.get("dependency_blocked_files", []):
@@ -150,13 +150,29 @@ Failure Reason:
 Attempt Count: {touched.get("attempt_count")}
 """
 
+        cycle_context = ""
+        cycle_files = issue.get("original_finding", {}).get("cycle_files", [])
+        if cycle_files:
+            from tools.safe_repo import safe_read_text
+            peers = []
+            for peer in cycle_files[:6]:
+                if peer == target_file or is_test_file(peer):
+                    continue
+                try:
+                    peers.append({"path": peer, "source": safe_read_text(repo_local_path, peer, max_bytes=12000)[:6000]})
+                except (OSError, ValueError):
+                    continue
+            cycle_context = ("Circular dependency context (other files are READ ONLY): " + json.dumps(peers) +
+                             "\nGenerate SEARCH blocks from the selected target file only. Preserve public behavior; if a single-file repair cannot safely resolve the cycle, do not generate an unrelated edit.")
         prompt = f"""{CODE_GENERATOR_SYSTEM}
 
 Issue to fix: {plan.get("proposed_action") or plan.get("action") or plan.get("issue_summary")}
 Preserve existing behavior demonstrated by the read-only test evidence. Check actual repository API signatures and types; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Do not substitute one dynamic code execution mechanism for another. Do not edit, delete, skip or weaken tests to obtain a pass.
 Original Issue Context: {json.dumps(issue)}
+When test evidence includes a supplied clock, database, mock or other dependency, use that existing object's API exactly as shown in the test. Never replace it with a global API or invent a new query signature.
 {failure_context}
 {previous_attempt_context}
+{cycle_context}
 
 File path: {target_file}
 Current file content:
@@ -215,7 +231,9 @@ Current file content:
                         new_content = f.read()
                     diff = _generate_diff(file_content, new_content, target_file)
                     rejection = None
-                    if non_behavioral_repair(target_file, file_content, new_content):
+                    if protected_inline_tests_changed(target_file, file_content, new_content):
+                        rejection = "Rejected repair modifying protected inline tests."
+                    elif non_behavioral_repair(target_file, file_content, new_content):
                         rejection = "Rejected comment/format-only repair: no AST change or CSS behavior change."
                     elif introduces_dynamic_execution_replacement(target_file, file_content, new_content):
                         rejection = "Rejected eval repair introducing another dynamic code execution mechanism."

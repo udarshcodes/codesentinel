@@ -18,7 +18,7 @@ def is_test_file(path):
     parts = path.replace("\\", "/").split("/")
     name = parts[-1]
     return any(part in {"test", "tests", "__tests__"} for part in parts[:-1]) or (
-        name.startswith("test_") or name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", ".spec.ts", "_test.go"))
+        name.startswith("test_") or name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", ".spec.ts", ".test.mjs", ".spec.mjs", ".test.cjs", ".spec.cjs", "_test.go"))
     )
 
 
@@ -102,10 +102,10 @@ def pytest_failure_targets(repo, logs):
     return list(targets.values())
 
 
-def enrich_findings(repo, findings, logs):
+def enrich_findings(repo, findings, logs, suite="Python"):
     """Attach test evidence to scanner findings, or add a new functional finding."""
     updated = [dict(finding) for finding in findings]
-    for target in pytest_failure_targets(repo, logs):
+    for target in suite_failure_targets(repo, logs, suite):
         existing = [finding for finding in updated if finding.get("file") == target["file"] and
                     isinstance(finding.get("line"), int) and target["line"] <= finding["line"] <= target["end_line"] and
                     finding.get("remediation_mode") != "manual_review" and finding.get("tool") not in
@@ -115,31 +115,285 @@ def enrich_findings(repo, findings, logs):
                 finding["test_evidence"] = target
             continue
         updated.append({"file": target["file"], "line": target["line"], "symbol": target["symbol"],
-                        "tool": "pytest_baseline", "category": "functional", "severity": "HIGH",
+                        "tool": {"Python": "pytest_baseline", "Go": "go_test_baseline", "Rust": "rust_test_baseline"}.get(suite, "node_test_baseline"), "category": "functional", "severity": "HIGH",
                         "issue": f"Existing test failure involving {target['symbol']}; inspect the test contract and implementation.",
                         "test_evidence": target})
     return updated
 
 
-def failed_patch_ids(repo, logs, patches, issues):
+def failed_patch_ids(repo, logs, patches, issues, suite="Python"):
     """Associate failures with actual planned implementation symbols/files, not the last patch."""
-    targets = pytest_failure_targets(repo, logs)
+    targets = suite_failure_targets(repo, logs, suite)
     by_id = {str(issue.get("id")): issue for issue in issues}
     matched = []
-    for patch in patches:
-        issue_id = patch.get("patch_id")
-        if issue_id is None:
-            continue
-        finding = by_id.get(str(issue_id), {}).get("original_finding", {})
-        evidence = finding.get("test_evidence") or {}
-        file = patch.get("file")
-        for target in targets:
-            if file != target["file"]:
-                continue
-            if evidence.get("symbol") and evidence["symbol"] != target["symbol"]:
-                continue
-            # Without a pre-patch symbol identity, the file is the conservative
-            # attribution boundary (line numbers may have shifted after editing).
-            matched.append(issue_id)
+    patches = list(patches)
+    for target in targets:
+        candidates = [patch for patch in patches if patch.get("file") == target["file"] and patch.get("patch_id") is not None]
+        evidence_matches = []
+        unknown = []
+        for patch in candidates:
+            issue_id = patch["patch_id"]
+            finding = by_id.get(str(issue_id), {}).get("original_finding", {})
+            symbol = (finding.get("test_evidence") or {}).get("symbol") or finding.get("symbol")
+            if symbol == target["symbol"]:
+                evidence_matches.append(issue_id)
+            elif not symbol:
+                unknown.append(issue_id)
+        matched.extend(evidence_matches or (unknown if len(unknown) == 1 and len(candidates) == 1 else []))
+    return list(dict.fromkeys(matched))
+
+# Native Node TAP, Go's test runner and Rust's test harness all report failed
+# test identities. Restrict mapping to straightforward, local source contracts;
+# avoid guessing when a test exercises several implementation functions.
+BASELINE_TOOLS = {"pytest_baseline", "node_test_baseline", "go_test_baseline", "rust_test_baseline"}
+
+
+def _read(repo, path):
+    try:
+        return safe_read_text(repo, path, max_bytes=256_000)
+    except (OSError, ValueError):
+        return ""
+
+
+def _files(repo, suffix):
+    count = 0
+    for index, (root, dirs, files, _) in enumerate(safe_walk(repo)):
+        if index >= 5000:
             break
-    return matched
+        dirs[:] = [d for d in dirs if d not in _IGNORED and not d.startswith(".")]
+        for name in files:
+            if name.endswith(suffix):
+                count += 1
+                if count > 5000:
+                    return
+                yield os.path.relpath(os.path.join(root, name), repo).replace(os.sep, "/")
+
+
+def _definitions(source, pattern):
+    matches = list(re.finditer(pattern, source, re.M))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+        yield match.group(1), source.count("\n", 0, match.start()) + 1, source.count("\n", 0, end) + (1 if index + 1 == len(matches) else 0)
+
+
+def _target(path, symbol, line, end_line, node, diagnostic, source):
+    return {"file": path, "symbol": symbol, "line": line, "end_line": end_line,
+            "tests": [{"node": node, "diagnostic": diagnostic[:700], "source": source[:2600]}]}
+
+
+def _combine(targets):
+    result = {}
+    for target in targets:
+        key = target["file"], target["symbol"]
+        if key not in result:
+            result[key] = target
+        elif len(result[key]["tests"]) < 3:
+            result[key]["tests"].extend(target["tests"])
+    return list(result.values())
+
+
+def node_failure_targets(repo, logs, project_dir=""):
+    import posixpath
+    result = []
+    # TAP location belongs to the failing test, rather than a stack frame
+    # in a runtime library. Docker mounts the selected project at /sandbox/repo.
+    blocks = re.split(r"(?m)^not ok \d+ - ", logs)[1:_MAX_FAILURES + 1]
+    # Node versions/reporters may emit the spec reporter's "test at" instead.
+    if not blocks:
+        blocks = re.split(r"(?m)(?=^test at )", logs)[1:_MAX_FAILURES + 1]
+    for block in blocks:
+        location = re.search(r"(?m)^\s*(?:location:\s*['\"]?|test at )(?:/sandbox/repo/)?([\w./-]+\.(?:js|mjs|ts|cjs)):(\d+):\d+", block)
+        if not location:
+            continue
+        path = posixpath.normpath(posixpath.join(project_dir, location[1]))
+        if path.startswith("../") or not is_test_file(path):
+            continue
+        test_source = _read(repo, path)
+        lines = test_source.splitlines()
+        start = int(location[2]) - 1
+        if not 0 <= start < len(lines) or not re.match(r"\s*(?:test|it)\s*\(", lines[start]):
+            continue
+        end = next((i for i in range(start + 1, len(lines)) if re.match(r"\s*(?:test|it)\s*\(", lines[i])), len(lines))
+        snippet = "\n".join(lines[start:end])[:2600]
+        called = set(re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(", snippet))
+        candidates = []
+        for imports, module in re.findall(r"\bimport\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\"]", test_source):
+            if not module.startswith("."):
+                continue
+            source_path = posixpath.normpath(posixpath.join(posixpath.dirname(path), module))
+            if source_path.startswith("../") or is_test_file(source_path):
+                continue
+            source = _read(repo, source_path)
+            definitions = list(_definitions(source, r"^[ \t]*(?:export\s+)?(?:async\s+)?function\s+([\w$]+)\s*\("))
+            for item in imports.split(","):
+                alias = re.fullmatch(r"\s*([\w$]+)(?:\s+as\s+([\w$]+))?\s*", item)
+                if alias and (alias[2] or alias[1]) in called:
+                    candidates.extend((source_path, *definition) for definition in definitions if definition[0] == alias[1])
+        if len(candidates) == 1:
+            result.append(_target(*candidates[0], f"{path}:{start + 1}", block.split("\n  ...", 1)[0], snippet))
+    return _combine(result)
+
+
+def go_failure_targets(repo, logs):
+    result = []
+    failed = set(re.findall(r"(?m)^--- FAIL: (Test\w+)\s", logs)[:_MAX_FAILURES])
+    if not failed:
+        return []
+    files = list(_files(repo, ".go"))
+    for name in sorted(failed):
+        tests = []
+        for path in files:
+            if not path.endswith("_test.go"):
+                continue
+            source = _read(repo, path)
+            for symbol, line, end in _definitions(source, r"^func\s+(\w+)\s*\("):
+                if name == symbol:
+                    tests.append((path, "\n".join(source.splitlines()[line-1:end-1]), re.search(r"(?m)^package\s+(\w+)", source)))
+        if len(tests) != 1:
+            continue
+        path, snippet, package = tests[0]
+        if not package:
+            continue
+        candidates = []
+        called = set(re.findall(r"(?<![\w.])(\w+)\s*\(", snippet))
+        for implementation in files:
+            if implementation.endswith("_test.go") or os.path.dirname(implementation) != os.path.dirname(path):
+                continue
+            source = _read(repo, implementation)
+            implementation_package = re.search(r"(?m)^package\s+(\w+)", source)
+            if not implementation_package or implementation_package[1] != package[1]:
+                continue
+            candidates.extend((implementation, *definition) for definition in _definitions(source, r"^func\s+(\w+)\s*\(") if definition[0] in called)
+        if len(candidates) == 1:
+            diagnostic = next((line for line in logs.splitlines() if line.startswith("--- FAIL: " + name)), name)
+            result.append(_target(*candidates[0], f"{path}::{name}", diagnostic, snippet))
+    return _combine(result)
+
+
+def rust_failure_targets(repo, logs):
+    result = []
+    failed = set(re.findall(r"(?m)^test (?:[\w:]+::)?(\w+) \.\.\. FAILED\s*$", logs)[:_MAX_FAILURES])
+    if not failed:
+        return []
+    files = list(_files(repo, ".rs"))
+    for name in sorted(failed):
+        tests = []
+        for path in files:
+            source = _read(repo, path)
+            for match in re.finditer(r"(?m)^\s*#\[test\]\s*\n\s*fn\s+(\w+)\s*\(", source):
+                if match[1] == name:
+                    tail = source[match.start():]
+                    next_fn = re.search(r"(?m)^\s*(?:#\[test\]|(?:pub\s+)?fn\s+\w+\s*\()", tail[match.end()-match.start():])
+                    end = match.end()-match.start() + next_fn.start() if next_fn else len(tail)
+                    tests.append((path, tail[:end][:2600]))
+        if len(tests) != 1:
+            continue
+        path, snippet = tests[0]
+        source = _read(repo, path)
+        called = set(re.findall(r"(?<![\w.:])(\w+)\s*\(", snippet)) - {name}
+        # Only map directly to functions in this same module, before inline tests.
+        production = re.split(r"(?m)^\s*#\[cfg\(test\)\]", source, maxsplit=1)[0]
+        candidates = [(path, *definition) for definition in _definitions(production, r"^[ \t]*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(") if definition[0] in called]
+        if len(candidates) == 1:
+            result.append(_target(*candidates[0], f"{path}::{name}", f"Rust test {name} failed", snippet))
+    return _combine(result)
+
+
+def suite_failure_targets(repo, logs, suite="Python"):
+    if suite == "Python":
+        return pytest_failure_targets(repo, logs)
+    if suite.startswith("Node.js (") and suite.endswith(")"):
+        return node_failure_targets(repo, logs, os.path.dirname(suite[9:-1]))
+    if suite == "Go":
+        return go_failure_targets(repo, logs)
+    if suite == "Rust":
+        return rust_failure_targets(repo, logs)
+    return []
+
+
+def protected_inline_tests_changed(path, before, after):
+    """Fail closed on edits to inline Rust test modules/functions, including
+    deleting their attributes. Preserve the original suffix verbatim when tests
+    are mixed in a source file; complex layouts require manual review."""
+    if not path.endswith(".rs"):
+        return False
+    marker = re.compile(r"(?m)^\s*#\[\s*(?:cfg\s*\(\s*test\s*\)|test)\s*\]")
+    match = marker.search(before)
+    if not match:
+        return False
+    modified = marker.search(after)
+    if not modified or before[match.start():].strip() != after[modified.start():].strip():
+        return True
+    # A new attribute directly before a protected module can disable its tests.
+    return (before[:match.start()].rstrip().splitlines()[-1:] !=
+            after[:modified.start()].rstrip().splitlines()[-1:]) and after[:modified.start()].rstrip().endswith("]")
+
+
+def collect_baseline_evidence(repo, findings, notes):
+    """Run each supported, detected baseline without permitting repository edits.
+    New findings never target test files, and setup failure isn't a test failure.
+    """
+    import json
+    from tools.safe_repo import safe_path_exists
+    from tools.project_dependencies import prepare_python_dependencies
+    from tools.node_dependencies import prepare_node_dependencies
+    from tools.sandbox_runner import run_sandboxed_subprocess
+
+    if not repo or not os.path.isdir(repo):
+        return {}
+    suites = []
+    if has_python_tests(repo):
+        suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no", "-p", "no:cacheprovider"], repo, prepare_python_dependencies))
+    for path in ("frontend/package.json", "backend/package.json", "package.json"):
+        if not safe_path_exists(repo, path):
+            continue
+        try:
+            script = json.loads(_read(repo, path)).get("scripts", {}).get("test", "")
+            if script and 'echo "Error: no test specified"' not in script:
+                suites.append((f"Node.js ({path})", ["npm", "test"], os.path.dirname(os.path.join(repo, path)), prepare_node_dependencies))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    if safe_path_exists(repo, "go.mod"):
+        suites.append(("Go", ["go", "test", "-vet=off", "./..."], repo, None))
+    if safe_path_exists(repo, "Cargo.toml"):
+        suites.append(("Rust", ["cargo", "test", "--locked"], repo, None))
+    if not suites:
+        return {}
+    updated = list(findings)
+    notes = list(notes)
+    statuses = []
+    for label, command, cwd, prepare in suites:
+        status = "UNAVAILABLE"
+        try:
+            if prepare and prepare(cwd).get("status") == "failed":
+                notes.append(f"{label} baseline tests were not run: dependency preparation failed.")
+            else:
+                result = run_sandboxed_subprocess(command, cwd=cwd, timeout=90, read_only_repo=True, max_output_bytes=1_000_000)
+                logs = result.get("stdout", "") + "\n" + result.get("stderr", "")
+                status = result.get("status", "UNAVAILABLE")
+                if status == "FAILED":
+                    if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", logs):
+                        status = "UNAVAILABLE"
+                    else:
+                        updated = enrich_findings(repo, updated, logs, suite=label)
+                        mapped = len(suite_failure_targets(repo, logs, suite=label))
+                        notes.append(f"{label} baseline tests failed; {mapped} implementation symbols have mapped test evidence. Unmapped failures require validation review.")
+                if status == "SUCCESS":
+                    notes.append(f"{label} baseline test command succeeded; final validation still runs all recognized suites.")
+                elif status != "FAILED":
+                    status = "UNAVAILABLE"
+                    notes.append(f"{label} baseline test execution was unavailable or timed out; no baseline pass is claimed.")
+        except Exception:
+            status = "UNAVAILABLE"
+            notes.append(f"{label} baseline test execution could not be completed.")
+        statuses.append(status)
+    return {"static_findings": updated, "scanner_notes": notes,
+            "baseline_test_status": "FAILED" if "FAILED" in statuses else "UNAVAILABLE" if "UNAVAILABLE" in statuses else "SUCCESS"}
+
+
+def bounded_diagnostics(logs, limit=6000):
+    if len(logs) <= limit:
+        return logs
+    marker = "\n[Middle diagnostics omitted]\n"
+    first = (limit - len(marker)) // 2
+    return logs[:first] + marker + logs[-(limit-len(marker)-first):]

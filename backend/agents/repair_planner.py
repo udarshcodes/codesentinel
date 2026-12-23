@@ -3,6 +3,7 @@ from models.pipeline_state import PipelineState
 from config import GROQ_API_KEYS
 from tools.llm_router import invoke_llm
 from tools.prompt_cache import REPAIR_PLANNER_SYSTEM
+from tools.test_evidence import BASELINE_TOOLS
 
 
 async def agent_repair_planner(state: PipelineState):
@@ -103,7 +104,7 @@ Return ONLY valid JSON array:
                                 "risk_level": "low-risk", "reasoning": "Registry and OSV evidence establish a candidate, not a compatibility guarantee."})
     for issue in investigated_issues:
         finding = issue.get("original_finding", {})
-        if "id" in issue and str(issue["id"]) not in planned and finding.get("tool") == "pytest_baseline":
+        if "id" in issue and str(issue["id"]) not in planned and (finding.get("tool") in BASELINE_TOOLS or finding.get("test_evidence")):
             repair_plan.append({"issue_id": issue["id"], "issue_summary": issue.get("description", "Existing test failure"),
                                 "proposed_action": "Repair the identified implementation symbol to satisfy its existing test contract without modifying tests.",
                                 "risk_level": "low-risk", "reasoning": "An existing test failed and directly calls this implementation."})

@@ -172,7 +172,11 @@ async def agent_pr_author(state: PipelineState):
                     f"- {str(suite.get('name', 'Suite'))[:120]}: {suite.get('status', 'UNKNOWN')}"
                     for suite in latest["test_suites"])
             if latest.get("logs"):
-                desc += "\n\n### Validation diagnostics\n```text\n" + str(latest["logs"])[-6000:].replace("```", "~~~") + "\n```"
+                desc += "\n\n### Validation diagnostics\n```text\n" + str(latest["logs"]).split("\n\nTest Results:", 1)[0][-6000:].replace("```", "~~~") + "\n```"
+            for suite in latest.get("test_suites", []):
+                if suite.get("status") in {"SUCCESS", "NO_TESTS"}:
+                    continue
+                desc += "\n\n#### " + str(suite.get("name", "Suite"))[:120] + "\n```text\n" + str(suite.get("logs", ""))[-6000:].replace("```", "~~~") + "\n```"
             if state.get("scanner_notes"):
                 desc += "\n\n### Scan coverage\n" + "\n".join(f"- {note}" for note in state["scanner_notes"])
             manual = [issue for issue in state.get("investigated_issues", []) if issue.get("remediation_mode") == "manual_review"]
