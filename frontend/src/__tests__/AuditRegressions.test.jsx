@@ -145,3 +145,15 @@ it('distinguishes rejected patch attempts from a GitHub publication failure', ()
   expect(screen.getAllByText('No publishable changes').length).toBeGreaterThan(0);
   expect(screen.queryByText('Pull Request Generation Failed')).toBeNull();
 });
+
+it('counts duplicate scanner evidence separately and does not claim security verification ran after a planning failure', () => {
+  render(<PRSummary state={{status:'FAILED', patches:[], repair_plan:[],
+    static_findings:[{issue:'Primary'}, {issue:'Duplicate'}],
+    investigated_issues:[{id:0}], unplanned_issue_ids:[0],
+    dismissed_findings:[{finding:{issue:'Duplicate'}, duplicate_of:0, reason:'Grouped evidence'}]}} />);
+  expect(screen.getByText('Grouped Duplicate Detections:')).toBeTruthy();
+  expect(screen.getByText('Grouped duplicate scanner evidence (1)')).toBeTruthy();
+  expect(screen.getByText('Findings Without Repair Plan:')).toBeTruthy();
+  expect(screen.getAllByText('Not Run')).toHaveLength(2);
+  expect(screen.queryByText('Unaccounted Detections:')).toBeNull();
+});

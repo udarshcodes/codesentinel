@@ -112,6 +112,7 @@ export function getAgentStatus(agentKey, state, flags) {
   }
 
   if (isCompleted) {
+    if (agentKey === 'repair_planner' && state.unplanned_issue_ids?.length) return { displayStatus: 'Review Required', statusType: 'warning' };
     if (agentKey === 'bug_investigator' && state.uninvestigated_findings?.length) return { displayStatus: 'Review Required', statusType: 'warning' };
     if (agentKey === 'static_analysis' && state.scanners_failed) return { displayStatus: 'Review Required', statusType: 'warning' };
     if (agentKey === 'code_generator' && !(state.patches || []).some(p => p.applied)) return { displayStatus: 'No Changes Applied', statusType: 'warning' };

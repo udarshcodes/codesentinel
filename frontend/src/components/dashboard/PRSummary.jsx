@@ -16,9 +16,12 @@ export default function PRSummary({ state }) {
 
   const totalFindings = (state.dependency_findings?.length || 0) + (state.static_findings?.length || 0);
   const remediationCandidates = state.investigated_issues?.length || 0;
-  const dismissed = state.dismissed_findings || [];
+  const classified = state.dismissed_findings || [];
+  const duplicates = classified.filter(entry => entry.duplicate_of != null);
+  const dismissed = classified.filter(entry => entry.duplicate_of == null);
+  const unplanned = state.unplanned_issue_ids || [];
   const uninvestigated = state.uninvestigated_findings || [];
-  const unaccounted = Math.max(0, totalFindings - remediationCandidates - dismissed.length - uninvestigated.length);
+  const unaccounted = Math.max(0, totalFindings - remediationCandidates - classified.length - uninvestigated.length);
   const patchesGenerated = state.patches?.length || 0;
   const patchesApplied = state.patches?.filter(p => p.applied)?.length || 0;
   const patchesRejected = state.patches?.filter(p => p.applied === false)?.length || 0;
@@ -33,7 +36,7 @@ export default function PRSummary({ state }) {
   const allTestsPassed = validationRan && validationResults.at(-1).passed === true && validationResults.at(-1).tests_executed !== false;
   
   const securityVerified = state.security_verified === true;
-  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0;
+  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0 || unplanned.length > 0;
   const noAutomaticChanges = isNoRepairOutcome(state);
   const noPublishableChanges = !pr_url && /^No valid code changes/i.test(pr_error || '');
   const publicationNotNeeded = noAutomaticChanges || noPublishableChanges;
@@ -76,7 +79,8 @@ export default function PRSummary({ state }) {
   const borderClass = isError ? 'border-[#EF4444]/30' : (isWarning ? 'border-[#F59E0B]/30' : 'border-[#22C55E]/30');
 
   const validationStatus = validationResults.at(-1)?.infrastructure_error ? "Environment Unavailable" : validationRan ? (allTestsPassed ? "Verified" : "Review Required") : "Not Run";
-  const securityStatus = securityVerified ? "Verified" : publicationNotNeeded && !validationRan ? "Not Run" : "Review Required";
+  const securityRan = securityVerified || state.completed_nodes?.includes("security_verifier") || state.last_completed_node === "security_verifier" || (state.security_retry_count || 0) > 0;
+  const securityStatus = securityVerified ? "Verified" : securityRan ? "Review Required" : "Not Run";
 
   const handleRetryPR = async () => {
     setIsRetrying(true);
@@ -135,6 +139,14 @@ export default function PRSummary({ state }) {
             <div className="font-medium text-foreground">{remediationCandidates}</div>
             <div className="text-muted-foreground">Dismissed Findings:</div>
             <div className="font-medium text-foreground">{dismissed.length}</div>
+            {duplicates.length > 0 && <>
+              <div className="text-muted-foreground">Grouped Duplicate Detections:</div>
+              <div className="font-medium text-foreground">{duplicates.length}</div>
+            </>}
+            {unplanned.length > 0 && <>
+              <div className="text-muted-foreground">Findings Without Repair Plan:</div>
+              <div className="font-medium text-status-warning">{unplanned.length}</div>
+            </>}
             <div className="text-muted-foreground">Uninvestigated Findings:</div>
             <div className="font-medium text-foreground">{uninvestigated.length}</div>
             {unaccounted > 0 && <>
@@ -164,7 +176,7 @@ export default function PRSummary({ state }) {
       {unaccounted > 0 && (
         <p className="text-sm text-status-warning mb-6">Some detections have no recorded investigation outcome. Rerun the analysis to reconcile them; do not treat them as dismissed.</p>
       )}
-      {[['Dismissed findings', dismissed], ['Uninvestigated findings — manual review required', uninvestigated]].map(([label, entries]) => entries.length > 0 && (
+      {[['Dismissed findings', dismissed], ['Grouped duplicate scanner evidence', duplicates], ['Uninvestigated findings — manual review required', uninvestigated]].map(([label, entries]) => entries.length > 0 && (
         <details key={label} className="bg-background rounded-xl p-6 border border-border mb-6">
           <summary className="cursor-pointer font-medium">{label} ({entries.length})</summary>
           <ul className="mt-3 space-y-3">
