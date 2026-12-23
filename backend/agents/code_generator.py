@@ -80,13 +80,19 @@ async def agent_code_generator(state: PipelineState):
 
     # We always retry if it's the first time or if the issue explicitly failed or was never patched
     for plan in repair_plan:
+        # Approval is per fix, never per plan. Even a resumed worker must not
+        # generate or apply a pending or rejected high-risk repair.
+        if plan.get("status") == "rejected" or (
+            plan.get("risk_level") == "high-risk" and plan.get("status") != "approved"
+        ):
+            continue
         issue_id = plan.get("issue_id")
 
         # Check if already patched successfully in previous attempts
         existing_patch = next(
             (p for p in reversed(patches) if p.get("patch_id") == issue_id), None
         )
-        if retry_count > 0 and existing_patch and existing_patch.get("applied"):
+        if existing_patch and existing_patch.get("applied"):
             # It was applied. Did it fail validation or security?
             if issue_id not in failed_issue_ids and not touched_symbols.get(
                 issue_id, {}

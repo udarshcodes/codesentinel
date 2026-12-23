@@ -50,6 +50,7 @@ export function usePipeline(taskId) {
             static_findings: stateData.pipeline_state?.static_findings || [],
             investigated_issues: stateData.pipeline_state?.investigated_issues || [],
             repair_plan: stateData.pipeline_state?.repair_plan,
+            unplanned_issue_ids: stateData.pipeline_state?.unplanned_issue_ids || [],
             current_fix: stateData.pipeline_state?.current_fix,
             patches: stateData.pipeline_state?.patches || [],
             material_files: stateData.pipeline_state?.material_files,

@@ -86,6 +86,7 @@ async def prepare_next_approval_cycle(state, node_name):
     state["awaiting_approval"] = True
     state["status"] = "WAITING_FOR_APPROVAL"
     state["approval_state"] = "pending"
+    state["approval_decision"] = None
     state["approval_payload"] = current_fix
     import uuid
     cycle_id = str(uuid.uuid4())
@@ -499,8 +500,13 @@ async def run_worker():
                     # state.pop("status", None) - removed to avoid stripping authoritative state
                     state["current_stage"] = current_stage
                     
-                    # If approval is required, transition to WAITING_FOR_APPROVAL atomically
-                    new_status = "WAITING_FOR_APPROVAL" if state.get("awaiting_approval") else "RUNNING"
+                    # Persist the completed node as RUNNING first. The planner's
+                    # awaiting_approval flag is a request, not a valid approval state.
+                    # prepare_next_approval_cycle below installs the complete cycle
+                    # before the only WAITING_FOR_APPROVAL save and event.
+                    state["status"] = "RUNNING"
+                    state["awaiting_approval"] = False
+                    new_status = "RUNNING"
                     
                     payload = {
                         "status": new_status,
@@ -589,6 +595,9 @@ async def run_worker():
                         print("CRITICAL: Failed to persist WAITING_FOR_APPROVAL state. Terminating safely.")
                         sys.exit(1)
                     
+                    # The paused worker must never heartbeat or advance the graph
+                    # after the approval is exposed to a user.
+                    heartbeat_task.cancel()
                     await post_event("WAITING_FOR_APPROVAL", "approval_required", event_data)
                     return
 

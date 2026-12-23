@@ -1,6 +1,4 @@
 import json
-import asyncio
-from datetime import datetime, timezone
 from models.pipeline_state import PipelineState
 from config import GROQ_API_KEYS
 from tools.llm_router import invoke_llm
@@ -22,17 +20,11 @@ async def agent_repair_planner(state: PipelineState):
             reason = "No automatic repairs selected; no actionable findings were identified."
         return {"repair_plan": [], "awaiting_approval": False, "pr_error": reason}
     if not GROQ_API_KEYS:
-        return {"repair_plan": [], "awaiting_approval": False, "pr_error": "No configured LLM credentials are available for repair planning."}
-
-    # Prevent massive payloads from mangling the LLM prompt
-    while (
-        len(json.dumps(investigated_issues)) > 12000 and len(investigated_issues) > 10
-    ):
-        investigated_issues.pop()
+        return {"repair_plan": [], "awaiting_approval": False, "pr_error": "No configured LLM credentials are available for repair planning.", "unplanned_issue_ids": [i["id"] for i in investigated_issues if "id" in i]}
 
     # Check if all issues are just dependency updates
     all_dependency = all(
-        "dependency" in str(issue.get("description") or issue.get("issue", "")).lower() or bool(issue.get("original_finding", {}).get("package"))
+        str(issue.get("description") or issue.get("issue", "")).lower().startswith(("outdated dependency", "vulnerable dependency")) or bool(issue.get("original_finding", {}).get("ecosystem"))
         for issue in investigated_issues
     )
     
@@ -45,12 +37,22 @@ async def agent_repair_planner(state: PipelineState):
             "issue_summary": issue.get("description") or issue.get("issue", "Dependency finding")
         } for issue in investigated_issues if "id" in issue]
     else:
-        # Tier 2 — Repair planning requires deep reasoning about fix ordering
-        # and risk classification.
-        prompt = f"""{REPAIR_PLANNER_SYSTEM}
+        # Bounded batches preserve every finding rather than dropping the tail
+        # when a large repository exceeds the planner prompt budget.
+        repair_plan = []
+        for offset in range(0, len(investigated_issues), 6):
+            batch = investigated_issues[offset:offset + 6]
+            compact = [{"id": issue.get("id"), "severity": issue.get("severity"),
+                        "description": str(issue.get("description") or issue.get("issue", ""))[:500],
+                        "root_cause": str(issue.get("root_cause", ""))[:400],
+                        "affected_files": issue.get("affected_files", [])[:5],
+                        "original_finding": {k: v for k, v in issue.get("original_finding", {}).items()
+                                             if k in {"file", "line", "rule", "tool", "package", "ecosystem", "recommended_version"}}}
+                       for issue in batch]
+            prompt = f"""{REPAIR_PLANNER_SYSTEM}
 
 Given these investigated issues:
-{json.dumps(investigated_issues)}
+{json.dumps(compact)}
 
 Propose only actionable repairs with a concrete behavior or security benefit. Do not change tests to silence scanners, replace pytest asserts, or add comment-only fixes. Report cosmetic findings for manual review. Create an ordered repair plan. Order matters (e.g. fix auth bypass before fixing API routes).
 Classify each fix as "low-risk" or "high-risk". High-risk categories: authentication changes, database schema changes, cryptographic changes.
@@ -60,22 +62,20 @@ Return ONLY valid JSON array:
   {{"issue_id": 1, "issue_summary": "...", "proposed_action": "...", "risk_level": "low-risk" | "high-risk", "reasoning": "..."}}
 ]"""
 
-        try:
-            repair_plan = await invoke_llm(
-                prompt,
-                agent_name="repair_planner",
-                task_class="DEEP",
-                expect_json=True,
-                json_array=True,
-            )
-            if not isinstance(repair_plan, list):
-                repair_plan = []
-        except Exception as e:
-            from tools.llm_router import LLMExhaustionError
-            if isinstance(e, LLMExhaustionError):
-                raise
-            print(f"Error planning repairs: {e}")
-            repair_plan = []
+            try:
+                plans = await invoke_llm(
+                    prompt, agent_name="repair_planner", task_class="DEEP",
+                    expect_json=True, json_array=True,
+                )
+                batch_ids = {str(issue.get("id")) for issue in batch if "id" in issue}
+                if isinstance(plans, list):
+                    repair_plan.extend(f for f in plans if isinstance(f, dict)
+                                       and str(f.get("issue_id")) in batch_ids)
+            except Exception as e:
+                from tools.llm_router import LLMExhaustionError
+                if isinstance(e, LLMExhaustionError):
+                    raise
+                print(f"Error planning repair batch: {e}")
 
     # Never let model-generated identifiers select unrelated or nonexistent issues.
     issues_by_id = {str(issue.get("id")): issue for issue in investigated_issues if "id" in issue}
@@ -90,8 +90,8 @@ Return ONLY valid JSON array:
                                       f"same-major release {finding['recommended_version']}; its OSV candidate scan found no advisories. "
                                       "Synchronize applicable lockfiles, verify compatibility, build, test and rescan. Do not downgrade or invent versions.")
     planned = {str(fix["issue_id"]) for fix in repair_plan}
-    for issue in state.get("investigated_issues", []):
-        if issue.get("original_finding", {}).get("rule") == "B113" and str(issue.get("id")) not in planned:
+    for issue in investigated_issues:
+        if "id" in issue and issue.get("original_finding", {}).get("rule") == "B113" and str(issue.get("id")) not in planned:
             repair_plan.insert(0, {"issue_id": issue["id"], "issue_summary": "HTTP request has no finite timeout",
                                    "proposed_action": "Add a finite request timeout while preserving other request arguments.",
                                    "risk_level": "low-risk", "reasoning": "Bounded request waiting; no credential or schema change."})
@@ -116,6 +116,8 @@ Return ONLY valid JSON array:
             str(fix.get("issue_summary", ""))
             + str(fix.get("reasoning", ""))
             + str(fix.get("proposed_action", ""))
+            + str(issues_by_id.get(str(fix.get("issue_id")), {}).get("description", ""))
+            + str(issues_by_id.get(str(fix.get("issue_id")), {}).get("issue", ""))
         ).lower()
         for kw in HIGH_RISK_KEYWORDS:
             if kw in description:
@@ -123,24 +125,20 @@ Return ONLY valid JSON array:
         return "low-risk"
 
     import hashlib
+    unique = {}
     for fix in repair_plan:
-        if fix.get("risk_level") != "high-risk":
-            fix["risk_level"] = classify_risk(fix)
-            
-        fix["issue_id"] = fix.get("issue_id", "unknown")
-        fix["issue_summary"] = fix.get("issue_summary", "")
-        fix["proposed_action"] = fix.get("proposed_action", "")
-        fix["reasoning"] = fix.get("reasoning", "")
-        fix["status"] = fix.get("status", "pending")
-        
-        if "id" in fix and "fix_id" not in fix:
-            fix["fix_id"] = str(fix.pop("id"))
-        elif "id" in fix:
-            fix.pop("id")
-            
-        if "fix_id" not in fix:
-            unique_str = f"{fix.get('issue_id')}-{fix.get('proposed_action')}-{fix.get('issue_summary')}"
-            fix["fix_id"] = hashlib.sha256(unique_str.encode()).hexdigest()[:12]
+        issue_id = str(fix["issue_id"])
+        if issue_id in unique or not isinstance(fix.get("proposed_action"), str) or not fix["proposed_action"].strip():
+            continue
+        risk_level = "high-risk" if fix.get("risk_level") == "high-risk" else classify_risk(fix)
+        # Never trust model-supplied approval status or identities.
+        canonical = {"issue_id": fix["issue_id"], "issue_summary": fix.get("issue_summary", ""),
+                     "proposed_action": fix["proposed_action"], "reasoning": fix.get("reasoning", ""),
+                     "risk_level": risk_level, "status": "pending"}
+        canonical["fix_id"] = hashlib.sha256(issue_id.encode()).hexdigest()[:16]
+        unique[issue_id] = canonical
+    repair_plan = list(unique.values())
+    unplanned = [issue["id"] for issue in investigated_issues if "id" in issue and str(issue["id"]) not in unique]
 
     # Check if any fix is high-risk to pause pipeline
     awaiting_approval = any(item.get("risk_level") == "high-risk" for item in repair_plan)
@@ -152,14 +150,15 @@ Return ONLY valid JSON array:
         return {
             "repair_plan": repair_plan,
             "awaiting_approval": True,
-            "approval_decision": None
+            "approval_decision": None,
+            "unplanned_issue_ids": unplanned
         }
 
-    result = {"repair_plan": repair_plan, "awaiting_approval": False}
+    result = {"repair_plan": repair_plan, "awaiting_approval": False, "unplanned_issue_ids": unplanned}
 
     if not repair_plan and investigated_issues:
         result["pr_error"] = (
-            "Failed to generate repair plan: API Rate Limit Exceeded or LLM failure."
+            "No actionable repair plan was produced; the findings require manual review."
         )
 
     return result

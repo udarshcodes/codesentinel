@@ -15,6 +15,7 @@ const initialState = {
   dismissed_findings: [],
   uninvestigated_findings: [],
   repair_plan: null,
+  unplanned_issue_ids: [],
   approval_payload: null,
   patches: [],
   validation_results: [],

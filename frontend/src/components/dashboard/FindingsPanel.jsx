@@ -32,6 +32,7 @@ export default function FindingsPanel({ state }) {
     const resolveStatus = (issueId, initialStatus) => {
       if (!issueId && issueId !== 0) return initialStatus
       
+      if (state.unplanned_issue_ids?.some(id => String(id) === String(issueId))) return 'Needs Review'
       const evidence = issueEvidence(state, issueId)
       if (evidence.attempted) {
         if (!evidence.applied) return 'Rejected'
@@ -39,7 +40,7 @@ export default function FindingsPanel({ state }) {
         return evidence.validationPassed && state.security_verified === true && !state.scanners_failed ? 'Fixed' : 'Needs Review'
       }
 
-      const isTerminal = ['COMPLETED', 'NEEDS_REVIEW'].includes(state.status)
+      const isTerminal = ['COMPLETED', 'NEEDS_REVIEW', 'FAILED'].includes(state.status)
       if (isTerminal && initialStatus === 'Identified') return 'Unresolved'
       if (isTerminal && initialStatus === 'Confirmed') return 'Unresolved'
       
@@ -60,7 +61,7 @@ export default function FindingsPanel({ state }) {
 
         // Improve category mapping
         let category = normalizeCategory(issue.original_finding?.package ? 'Dependency' : issue.category || issue.original_finding?.category);
-        if (title.toLowerCase().includes('css') || title.toLowerCase().includes('selector')) category = 'Code Quality';
+        if (category !== 'Security' && (title.toLowerCase().includes('css') || title.toLowerCase().includes('selector'))) category = 'Code Quality';
         else if (title.toLowerCase().includes('security') || issue.severity?.toLowerCase() === 'critical') category = 'Security';
         else if (title.toLowerCase().includes('dependency') || title.toLowerCase().includes('outdated')) category = 'Dependency';
 
@@ -86,7 +87,7 @@ export default function FindingsPanel({ state }) {
         
         let title = findingTitle(f);
         let category = normalizeCategory(f.category || (f.package ? 'Dependency' : 'Code Quality'));
-        if (title.toLowerCase().includes('css') || title.toLowerCase().includes('selector')) category = 'Code Quality';
+        if (category !== 'Security' && (title.toLowerCase().includes('css') || title.toLowerCase().includes('selector'))) category = 'Code Quality';
         else if (title.toLowerCase().includes('security') || f.severity?.toLowerCase() === 'critical') category = 'Security';
         else if (title.toLowerCase().includes('dependency') || title.toLowerCase().includes('outdated')) category = 'Dependency';
 

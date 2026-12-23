@@ -15,6 +15,7 @@ class PipelineState(TypedDict, total=False):
     uninvestigated_findings: NotRequired[list]
     rag_confidence_score: NotRequired[float]
     repair_plan: list
+    unplanned_issue_ids: NotRequired[list]
     patches: list
     manifest_originals: NotRequired[dict]
     dependency_blocked_files: NotRequired[list]

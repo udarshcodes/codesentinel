@@ -141,6 +141,7 @@ async def agent_static_analysis(state: PipelineState):
                                 "file": file_path,
                                 "issue": hit.get("message", "Pylint issue"),
                                 "tool": "pylint",
+                                "rule": hit.get("message-id", ""),
                                 "severity": "MEDIUM",
                                 "line": hit.get("line", 1),
                                 "category": "quality",
@@ -1067,6 +1068,15 @@ async def agent_static_analysis(state: PipelineState):
                 for i, line in enumerate(lines):
                     m = _rs_func.match(line)
                     if m and m.group(1) != "main":
+                        # Rust test functions are discovered by the test harness,
+                        # not called by name. Walk preceding attribute lines.
+                        attributes = []
+                        j = i - 1
+                        while j >= 0 and (not lines[j].strip() or lines[j].strip().startswith("#[")):
+                            attributes.append(lines[j].strip())
+                            j -= 1
+                        if any(re.search(r"#\[\s*(?:[\w]+::)*test\s*(?:\]|\()", attr) for attr in attributes):
+                            continue
                         defined_funcs[m.group(1)] = i + 1
                 for func_name, lineno in defined_funcs.items():
                     ref_count = sum(
@@ -1410,14 +1420,25 @@ async def agent_static_analysis(state: PipelineState):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
         for fpath in symlinks:
             rel_path = os.path.relpath(fpath, repo_local_path).replace("\\", "/")
+            # Never dereference a repository-controlled symlink. Its lexical
+            # target can identify an obvious escape, but cannot establish safety
+            # through a chain of links. Report it as a review-only scan limit.
+            try:
+                target = os.readlink(fpath)
+                candidate = os.path.abspath(os.path.join(os.path.dirname(fpath), target))
+                escapes = os.path.isabs(target) or os.path.commonpath([os.path.abspath(repo_local_path), candidate]) != os.path.abspath(repo_local_path)
+            except (OSError, ValueError):
+                escapes = True
             findings.append(
                 {
                     "file": rel_path,
-                    "issue": f"Symlink detected '{rel_path}'. Ensure it does not point outside the repository.",
+                    "issue": (f"Symlink '{rel_path}' has an absolute or potentially escaping target; not followed. Review before use."
+                              if escapes else f"Symlink '{rel_path}' was not followed during analysis. Lexical target is within the repository; link chains are not verified."),
                     "tool": "symlink_checker",
-                    "severity": "MEDIUM",
+                    "severity": "HIGH" if escapes else "LOW",
                     "line": 1,
                     "category": "security",
+                    "remediation_mode": "manual_review",
                 }
             )
 
