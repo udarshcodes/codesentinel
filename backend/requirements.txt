@@ -3,6 +3,8 @@ fastapi==0.136.3
 sse-starlette==3.4.4
 uvicorn[standard]==0.49.0
 chromadb==1.5.9
+# Chroma 1.5.9 requires the pre-1.0 tokenizer API (enable_truncation).
+tokenizers==0.23.3
 pydantic==2.13.4
 python-dotenv==1.2.2
 httpx==0.28.1
