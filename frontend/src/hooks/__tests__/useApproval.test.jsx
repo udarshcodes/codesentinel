@@ -67,7 +67,7 @@ describe('useApproval Race Conditions', () => {
     await act(async () => {
       resolveFetch({
         ok: true,
-        json: async () => ({ status: 'issued', approval_cycle_id: 'cycle-A', approval_token: 'token-A' })
+        json: async () => ({ status: 'issued', task_id: 'task-1', fix_id: 'fix-A', approval_cycle_id: 'cycle-A', approval_token: 'token-A' })
       });
     });
 
@@ -204,11 +204,11 @@ describe('useApproval Race Conditions', () => {
       await act(async () => {
           resolveFetch1({
             ok: true,
-            json: async () => ({ status: 'issued', approval_cycle_id: 'cycle-A', approval_token: 'token-A1' })
+            json: async () => ({ status: 'issued', task_id: 'task-1', fix_id: 'fix-A', approval_cycle_id: 'cycle-A', approval_token: 'token-A1' })
           });
           resolveFetch2({
             ok: true,
-            json: async () => ({ status: 'issued', approval_cycle_id: 'cycle-A', approval_token: 'token-A2' })
+            json: async () => ({ status: 'issued', task_id: 'task-1', fix_id: 'fix-A', approval_cycle_id: 'cycle-A', approval_token: 'token-A2' })
           });
       });
       
@@ -250,7 +250,7 @@ describe('useApproval Race Conditions', () => {
     await act(async () => {
       resolveFetchA({
         ok: true,
-        json: async () => ({ status: 'issued', approval_cycle_id: 'cycle-A', approval_token: 'token-A' })
+        json: async () => ({ status: 'issued', task_id: 'task-1', fix_id: 'fix-A', approval_cycle_id: 'cycle-A', approval_token: 'token-A' })
       });
     });
 

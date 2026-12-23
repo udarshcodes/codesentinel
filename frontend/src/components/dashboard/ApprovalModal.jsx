@@ -1,6 +1,6 @@
 import { AlertTriangle, ShieldCheck, XOctagon, Loader2 } from 'lucide-react'
 
-export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, error, tokenLoading, tokenReady, tokenRecoveryRequired, onRecover }) {
+export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, error, tokenLoading, tokenReady, tokenRecoveryRequired, tokenError, decisionLoading, onRecover, onRetry }) {
   if (!isOpen || !agentData) return null
 
   return (
@@ -14,17 +14,17 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
           </div>
         )}
         
-        {!tokenLoading && !tokenReady && !error && !tokenRecoveryRequired && (
+        {!tokenLoading && !tokenReady && tokenError && (
           <div className="bg-destructive/10 border-b border-destructive/20 p-4 text-sm text-destructive font-medium flex items-center gap-2">
             <XOctagon className="w-5 h-5" />
-            Failed to fetch security credentials. Please refresh the page to request a new token.
+            {tokenError}
           </div>
         )}
 
-        {tokenRecoveryRequired && (
+        {tokenRecoveryRequired && !tokenLoading && (
           <div className="bg-[#F59E0B]/10 border-b border-[#F59E0B]/20 p-4 text-sm text-status-warning font-medium flex items-center gap-2">
             <AlertTriangle className="w-5 h-5" />
-            Active credentials already exist but were lost from this session. You must recover them before proceeding.
+            Recover the approval credential for this change before proceeding.
           </div>
         )}
 
@@ -38,7 +38,7 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
           </div>
         </div>
 
-        <div className="p-6 overflow-y-auto space-y-6">
+        <div className="p-6 overflow-y-auto overflow-x-hidden min-w-0 space-y-6">
           <div>
             <div className="flex justify-between items-center mb-2">
               <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">Target Issue</h3>
@@ -49,7 +49,7 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
             </p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
             <div>
               <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-2">Assessed Risk</h3>
               <div className="bg-background border border-border p-3 rounded-lg flex items-center gap-2">
@@ -60,7 +60,7 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
             <div>
               <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-2">Required Action</h3>
               <div className="bg-background border border-border p-3 rounded-lg">
-                <span className="text-sm text-foreground font-medium">{agentData.proposed_action || 'Not provided'}</span>
+                <span className="text-sm text-foreground font-medium [overflow-wrap:anywhere]">{agentData.proposed_action || 'Not provided'}</span>
               </div>
             </div>
           </div>
@@ -68,14 +68,14 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
           <div>
             <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-2">AI Reasoning</h3>
             <div className="bg-background border border-border p-4 rounded-lg">
-              <p className="text-sm text-muted-foreground leading-relaxed">
+              <p className="text-sm text-muted-foreground leading-relaxed [overflow-wrap:anywhere]">
                 {agentData.reasoning || 'Not provided.'}
               </p>
             </div>
           </div>
         </div>
 
-        <div className="p-6 border-t border-border bg-secondary/30 flex items-center justify-between gap-3">
+        <div className="p-4 sm:p-6 border-t border-border bg-secondary/30 flex flex-wrap items-center justify-between gap-3">
           <div className="text-sm text-muted-foreground flex items-center gap-2">
             {tokenLoading && (
               <>
@@ -83,18 +83,19 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
                 <span>Securing approval credentials...</span>
               </>
             )}
-            {!tokenLoading && tokenReady && (
+            {!tokenLoading && tokenReady && !decisionLoading && (
               <span className="text-[#10B981] flex items-center gap-1">
                 <ShieldCheck className="w-4 h-4" /> Ready
               </span>
             )}
+            {decisionLoading && <span role="status">Submitting decision…</span>}
             {!tokenLoading && tokenRecoveryRequired && (
               <span className="text-status-warning flex items-center gap-1">
                 <AlertTriangle className="w-4 h-4" /> Recovery Required
               </span>
             )}
           </div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-3">
             {tokenRecoveryRequired ? (
               <button
                 onClick={onRecover}
@@ -104,11 +105,18 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
                 <ShieldCheck className="w-4 h-4" />
                 Recover Credentials
               </button>
+            ) : !tokenReady && !tokenLoading ? (
+              <button
+                onClick={onRetry}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md text-sm font-medium bg-primary text-white hover:bg-accent transition-colors"
+              >
+                Retry Credentials
+              </button>
             ) : (
               <>
                 <button
                   onClick={onReject}
-                  disabled={tokenLoading || !tokenReady}
+                  disabled={tokenLoading || !tokenReady || decisionLoading}
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md text-sm font-medium border border-border bg-background text-foreground hover:bg-accent transition-colors focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <XOctagon className="w-4 h-4 text-muted-foreground" />
@@ -116,7 +124,7 @@ export default function ApprovalModal({ isOpen, agentData, onApprove, onReject, 
                 </button>
                 <button
                   onClick={onApprove}
-                  disabled={tokenLoading || !tokenReady}
+                  disabled={tokenLoading || !tokenReady || decisionLoading}
                   className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md text-sm font-medium bg-primary text-white hover:bg-[#A855F7] transition-colors shadow-[0_4px_14px_0_rgba(139,92,246,0.25)] focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <ShieldCheck className="w-4 h-4" />

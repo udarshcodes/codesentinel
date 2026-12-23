@@ -1,122 +1,122 @@
-import { useContext, useEffect, useRef } from 'react';
+import { useCallback, useContext, useEffect, useRef } from 'react';
 import { PipelineContext } from '../context/PipelineContext';
 import { credentialStore } from '../services/credentialStore';
 
 export function useApproval(taskId) {
   const { state, dispatch } = useContext(PipelineContext);
-  const latestRequestId = useRef(null);
+  const credentialRequestRef = useRef(null);
   const latestDecisionRequestId = useRef(null);
-  const abortControllerRef = useRef(null);
   const decisionAbortControllerRef = useRef(null);
   const stateRef = useRef(state);
-  
+  const cycleId = state.approval_cycle_id;
+  const fixId = state.approval_payload?.fix_id;
+  const awaitingApproval = state.status === 'WAITING_FOR_APPROVAL';
+
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
 
-  useEffect(() => {
-    if (state.status === 'WAITING_FOR_APPROVAL' && !state.approval_token_ready && !state.token_recovery_required && !state.approval_token_loading) {
-      
-      const requestId = crypto.randomUUID();
-      latestRequestId.current = requestId;
-      
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
-      if (decisionAbortControllerRef.current) {
-        decisionAbortControllerRef.current.abort();
-      }
-      abortControllerRef.current = new AbortController();
-      const signal = abortControllerRef.current.signal;
-      
-      const requestContext = {
-        taskId,
-        cycleId: state.approval_cycle_id,
-        fixId: state.approval_payload?.fix_id
-      };
-      
-      const issueToken = async () => {
-        dispatch({ type: 'FETCH_TOKEN_START' });
-        
-        const apiUrl = import.meta.env.VITE_API_URL || '';
-        const viewToken = credentialStore.getViewToken(taskId);
-        try {
-          const res = await fetch(`${apiUrl}/api/v1/job/${encodeURIComponent(taskId)}/issue-approval-token`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${viewToken}`
-            },
-            signal
-          });
-          
-          if (latestRequestId.current !== requestId) return;
-          if (stateRef.current.approval_cycle_id !== requestContext.cycleId || 
-              stateRef.current.approval_payload?.fix_id !== requestContext.fixId || 
-              stateRef.current.status !== 'WAITING_FOR_APPROVAL') return;
-          
-          if (res.ok) {
-            const data = await res.json();
-            
-            if (latestRequestId.current !== requestId) return;
-            if (stateRef.current.approval_cycle_id !== requestContext.cycleId || 
-                stateRef.current.approval_payload?.fix_id !== requestContext.fixId || 
-                stateRef.current.status !== 'WAITING_FOR_APPROVAL') return;
-            
-            // We do NOT dispatch APPROVAL_REQUIRED here because issue-approval-token only issues a credential.
-            // Dispatching it would wipe out the true pipeline state's approval_payload.
-            
-            if (data.status === 'active') {
-                // If it already existed but we don't have it in session storage, check if it's there
-                if (credentialStore.hasCurrentToken(taskId, data.approval_cycle_id)) {
-                    dispatch({ type: 'FETCH_TOKEN_SUCCESS', payload: { cycleId: requestContext.cycleId, fixId: requestContext.fixId } });
-                } else {
-                    dispatch({ type: 'REQUIRE_RECOVERY' });
-                }
-            } else if (data.status === 'issued') {
-                credentialStore.setCurrentToken(taskId, data.approval_cycle_id, data.approval_token);
-                dispatch({ type: 'FETCH_TOKEN_SUCCESS', payload: { cycleId: requestContext.cycleId, fixId: requestContext.fixId } });
-            }
-          } else if (res.status === 409) {
-            dispatch({ type: 'REQUIRE_RECOVERY' });
-          } else {
-            dispatch({ type: 'FETCH_TOKEN_ERROR' });
-          }
-        } catch (err) {
-          if (err.name === 'AbortError') return;
-          if (latestRequestId.current !== requestId) return;
-          if (stateRef.current.approval_cycle_id !== requestContext.cycleId || 
-              stateRef.current.approval_payload?.fix_id !== requestContext.fixId || 
-              stateRef.current.status !== 'WAITING_FOR_APPROVAL') return;
-          console.error(err);
-          dispatch({ type: 'FETCH_TOKEN_ERROR' });
-        }
-      };
-      
-      issueToken();
-
-      return () => {
-        if (abortControllerRef.current) {
-          abortControllerRef.current.abort();
-        }
-        if (decisionAbortControllerRef.current) {
-          decisionAbortControllerRef.current.abort();
-        }
-      };
+  const requestCredential = useCallback(async (recover = false) => {
+    if (!awaitingApproval || !taskId || !cycleId || !fixId || credentialRequestRef.current) {
+      return { success: false };
     }
-  }, [state.status, state.approval_token_ready, state.token_recovery_required, state.approval_token_loading, state.approval_cycle_id, state.approval_payload?.fix_id, taskId, dispatch]);
 
+    const controller = new AbortController();
+    credentialRequestRef.current = controller;
+    const isCurrent = () => credentialRequestRef.current === controller &&
+      !controller.signal.aborted &&
+      stateRef.current.status === 'WAITING_FOR_APPROVAL' &&
+      stateRef.current.approval_cycle_id === cycleId &&
+      stateRef.current.approval_payload?.fix_id === fixId;
+    const fail = (message) => dispatch({ type: 'FETCH_TOKEN_ERROR', payload: message });
+
+    dispatch({ type: 'FETCH_TOKEN_START' });
+    // A slow or lost response must never leave the modal permanently disabled.
+    const timeout = setTimeout(() => {
+      if (isCurrent()) fail('Approval credential request timed out. Please retry.');
+      controller.abort();
+      if (credentialRequestRef.current === controller) credentialRequestRef.current = null;
+    }, 45000);
+
+    try {
+      const viewToken = credentialStore.getViewToken(taskId);
+      if (!viewToken) {
+        if (isCurrent()) fail('This tab is missing the analysis view credential. Open the original analysis tab.');
+        return { success: false };
+      }
+      const apiUrl = import.meta.env.VITE_API_URL || '';
+      const url = `${apiUrl}/api/v1/job/${encodeURIComponent(taskId)}/${recover ? 'recover-credential' : 'issue-approval-token'}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${viewToken}`,
+          ...(recover ? { 'Content-Type': 'application/json' } : {})
+        },
+        ...(recover ? { body: JSON.stringify({ approval_cycle_id: cycleId, fix_id: fixId }) } : {}),
+        signal: controller.signal
+      });
+      if (!isCurrent()) return { success: false };
+      if (!res.ok) {
+        if (res.status === 409 && !recover) {
+          dispatch({ type: 'REQUIRE_RECOVERY' });
+        } else {
+          fail(res.status === 429 ? 'Too many credential requests. Wait a minute, then retry.' :
+            res.status === 401 || res.status === 403 ? 'The analysis view credential was rejected. Open the original analysis tab.' :
+            `Could not obtain approval credentials (HTTP ${res.status}). Please retry.`);
+        }
+        return { success: false };
+      }
+
+      const data = await res.json();
+      if (!isCurrent()) return { success: false };
+      // Never associate a credential with a different task, fix or approval cycle.
+      if (data.task_id !== taskId || data.approval_cycle_id !== cycleId || data.fix_id !== fixId) {
+        fail('The pending approval changed while requesting credentials. Please retry.');
+        return { success: false };
+      }
+      if (!recover && data.status === 'active') {
+        if (!credentialStore.hasCurrentToken(taskId, cycleId)) {
+          dispatch({ type: 'REQUIRE_RECOVERY' });
+          return { success: false };
+        }
+      } else if (data.status === (recover ? 'recovered' : 'issued') && typeof data.approval_token === 'string' && data.approval_token) {
+        credentialStore.setCurrentToken(taskId, cycleId, data.approval_token);
+      } else {
+        fail('The server returned an invalid approval credential response. Please retry.');
+        return { success: false };
+      }
+      dispatch({ type: 'FETCH_TOKEN_SUCCESS', payload: { cycleId, fixId } });
+      return { success: true };
+    } catch {
+      if (isCurrent()) fail('Could not connect to the approval credential service. Please retry.');
+      return { success: false };
+    } finally {
+      clearTimeout(timeout);
+      if (credentialRequestRef.current === controller) credentialRequestRef.current = null;
+    }
+  }, [awaitingApproval, taskId, cycleId, fixId, dispatch]);
+
+  useEffect(() => {
+    // Only a change of approval identity/lifecycle (or unmount) should cancel a request.
+    // FETCH_TOKEN_START/SUCCESS/ERROR update the reducer, not this effect's dependencies.
+    if (awaitingApproval && taskId && cycleId && fixId &&
+        !stateRef.current.approval_token_ready && !stateRef.current.token_recovery_required) {
+      void requestCredential();
+    }
+
+    return () => {
+      credentialRequestRef.current?.abort();
+      credentialRequestRef.current = null;
+      decisionAbortControllerRef.current?.abort();
+      decisionAbortControllerRef.current = null;
+    };
+  }, [awaitingApproval, taskId, cycleId, fixId, requestCredential]);
 
   const submitDecision = async (decision) => {
-    if (state.approval_decision_loading) return { success: false, error: 'Submission in progress' };
+    if (state.approval_decision_loading || decisionAbortControllerRef.current) return { success: false, error: 'Submission in progress' };
 
     const requestId = crypto.randomUUID();
     latestDecisionRequestId.current = requestId;
-
-    if (decisionAbortControllerRef.current) {
-      decisionAbortControllerRef.current.abort();
-    }
-    decisionAbortControllerRef.current = new AbortController();
-    const signal = decisionAbortControllerRef.current.signal;
 
     const requestContext = {
       taskId,
@@ -129,6 +129,9 @@ export function useApproval(taskId) {
       return { success: false, error: 'Stale approval context' };
     }
 
+    const controller = new AbortController();
+    decisionAbortControllerRef.current = controller;
+    const signal = controller.signal;
     dispatch({ type: 'APPROVAL_DECISION_START' });
 
     try {
@@ -148,99 +151,56 @@ export function useApproval(taskId) {
       const data = await response.json();
 
       if (latestDecisionRequestId.current !== requestId) {
-        dispatch({ type: 'APPROVAL_DECISION_END' });
         return { success: false, error: 'Stale request' };
       }
 
       if (stateRef.current.approval_cycle_id !== requestContext.cycleId || 
           stateRef.current.approval_payload?.fix_id !== requestContext.fixId ||
           stateRef.current.status !== 'WAITING_FOR_APPROVAL') {
-        dispatch({ type: 'APPROVAL_DECISION_END' });
         return { success: false, error: 'Stale approval context after response' };
       }
 
       if (response.ok) {
         credentialStore.clearCurrentToken(taskId, cycleId);
         dispatch({ type: 'APPROVAL_RESOLVED', payload: data });
-        // The redcuer for APPROVAL_RESOLVED automatically clears approval_decision_loading,
-        // but we can explicitly dispatch end anyway just in case:
-        dispatch({ type: 'APPROVAL_DECISION_END' });
         return { success: true };
       }
       
       dispatch({ type: 'APPROVAL_DECISION_END' });
-      return { success: false, error: data.detail || 'Unknown error' };
+      if (response.status === 401 || ['expired_approval', 'authentication'].includes(data.detail?.error) ||
+          data.detail?.message?.startsWith('Active approval credential not found')) {
+        credentialStore.clearCurrentToken(taskId, cycleId);
+        dispatch({ type: 'REQUIRE_RECOVERY' });
+      }
+      return { success: false, error: typeof data.detail === 'string' ? data.detail : data.detail?.message || 'Approval could not be submitted. Please try again.' };
     } catch (err) {
-      dispatch({ type: 'APPROVAL_DECISION_END' });
+      if (latestDecisionRequestId.current === requestId &&
+          stateRef.current.approval_cycle_id === requestContext.cycleId &&
+          stateRef.current.approval_payload?.fix_id === requestContext.fixId) {
+        dispatch({ type: 'APPROVAL_DECISION_END' });
+      }
       if (err.name === 'AbortError') return { success: false, error: 'Aborted' };
       
       console.error('Error submitting approval decision', err);
       return { success: false, error: err.message };
+    } finally {
+      if (decisionAbortControllerRef.current === controller) decisionAbortControllerRef.current = null;
     }
   };
 
   const approve = () => submitDecision('approved');
   const reject = () => submitDecision('rejected');
 
-  const recoverToken = async () => {
-    const requestId = crypto.randomUUID();
-    latestRequestId.current = requestId;
-    
-    const requestContext = {
-      taskId,
-      cycleId: state.approval_cycle_id,
-      fixId: state.approval_payload?.fix_id
-    };
-
-    dispatch({ type: 'FETCH_TOKEN_START' });
-    const apiUrl = import.meta.env.VITE_API_URL || '';
-    const viewToken = credentialStore.getViewToken(taskId);
-    try {
-      const res = await fetch(`${apiUrl}/api/v1/job/${encodeURIComponent(taskId)}/recover-credential`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${viewToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ approval_cycle_id: requestContext.cycleId, fix_id: requestContext.fixId })
-      });
-      
-      if (latestRequestId.current !== requestId) return { success: false };
-      if (stateRef.current.approval_cycle_id !== requestContext.cycleId || 
-          stateRef.current.approval_payload?.fix_id !== requestContext.fixId || 
-          stateRef.current.status !== 'WAITING_FOR_APPROVAL') return { success: false };
-      if (res.ok) {
-        const data = await res.json();
-        
-        if (latestRequestId.current !== requestId) return { success: false };
-        if (stateRef.current.approval_cycle_id !== requestContext.cycleId || 
-            stateRef.current.approval_payload?.fix_id !== requestContext.fixId || 
-            stateRef.current.status !== 'WAITING_FOR_APPROVAL') return { success: false };
-
-        if (data.status === 'recovered') {
-          credentialStore.setCurrentToken(taskId, requestContext.cycleId, data.approval_token);
-          dispatch({ type: 'FETCH_TOKEN_SUCCESS', payload: { cycleId: requestContext.cycleId, fixId: requestContext.fixId } });
-          return { success: true };
-        }
-      }
-      dispatch({ type: 'FETCH_TOKEN_ERROR' });
-      return { success: false };
-    } catch (err) {
-      if (latestRequestId.current !== requestId) return { success: false };
-      if (stateRef.current.approval_cycle_id !== requestContext.cycleId || 
-          stateRef.current.approval_payload?.fix_id !== requestContext.fixId || 
-          stateRef.current.status !== 'WAITING_FOR_APPROVAL') return { success: false };
-          
-      console.error('Error recovering token', err);
-      dispatch({ type: 'FETCH_TOKEN_ERROR' });
-      return { success: false };
-    }
-  };
+  const recoverToken = () => requestCredential(true);
+  const retryToken = () => requestCredential(false);
 
   return {
     approve,
     reject,
     recoverToken,
+    retryToken,
+    tokenError: state.approval_token_error,
+    decisionLoading: state.approval_decision_loading,
     awaitingApproval: state.status === 'WAITING_FOR_APPROVAL',
     currentFix: state.approval_payload,
     tokenLoading: state.approval_token_loading,

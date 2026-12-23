@@ -39,6 +39,8 @@ const initialState = {
   current_agent: null,
   approval_token_loading: false,
   approval_token_ready: false,
+  approval_token_error: null,
+  approval_decision_loading: false,
   token_recovery_required: false,
   token_ready_cycle_id: null,
   token_ready_fix_id: null
@@ -59,25 +61,40 @@ function pipelineReducer(state, action) {
     case 'AGENT_START':
       return { ...initialState, status: 'RUNNING' };
     case 'FETCH_TOKEN_START':
-      return { ...state, approval_token_loading: true, approval_token_ready: false };
+      return { ...state, approval_token_loading: true, approval_token_ready: false, approval_token_error: null };
     case 'FETCH_TOKEN_SUCCESS':
       return { 
         ...state, 
         approval_token_loading: false, 
         approval_token_ready: true, 
+        approval_token_error: null,
         token_recovery_required: false,
         token_ready_cycle_id: action.payload?.cycleId || null,
         token_ready_fix_id: action.payload?.fixId || null
       };
     case 'FETCH_TOKEN_ERROR':
-      return { ...state, approval_token_loading: false, approval_token_ready: false };
+      return { ...state, approval_token_loading: false, approval_token_ready: false, approval_token_error: action.payload || 'Could not obtain approval credentials.' };
     case 'REQUIRE_RECOVERY':
-      return { ...state, approval_token_loading: false, approval_token_ready: false, token_recovery_required: true };
-    case 'HYDRATE_STATE':
-      return {
-        ...state,
-        ...action.payload
-      };
+      return { ...state, approval_token_loading: false, approval_token_ready: false, approval_token_error: null, token_recovery_required: true };
+    case 'HYDRATE_STATE': {
+      const next = { ...state, ...action.payload };
+      if (next.task_id !== state.task_id ||
+          next.approval_cycle_id !== state.approval_cycle_id ||
+          next.approval_payload?.fix_id !== state.approval_payload?.fix_id ||
+          (next.status !== state.status && [next.status, state.status].includes('WAITING_FOR_APPROVAL'))) {
+        return {
+          ...next,
+          approval_token_loading: false,
+          approval_token_ready: false,
+          approval_token_error: null,
+          token_recovery_required: false,
+          token_ready_cycle_id: null,
+          token_ready_fix_id: null,
+          approval_decision_loading: false
+        };
+      }
+      return next;
+    }
     case 'AGENT_COMPLETE': {
       const AGENT_ORDER = [
         'repo_mapper', 'dependency_analyzer', 'static_analysis',
@@ -113,7 +130,7 @@ function pipelineReducer(state, action) {
     case 'APPROVAL_REQUIRED': {
       const isNewCycle = (action.payload.approval_cycle_id !== undefined && action.payload.approval_cycle_id !== state.approval_cycle_id);
       const isNewFix = (action.payload.approval_payload?.fix_id !== undefined && action.payload.approval_payload?.fix_id !== state.approval_payload?.fix_id);
-      const resetTokenState = isNewCycle || isNewFix;
+      const resetTokenState = isNewCycle || isNewFix || state.status !== 'WAITING_FOR_APPROVAL';
       return { 
         ...state, 
         status: action.payload.status || state.status,
@@ -121,10 +138,11 @@ function pipelineReducer(state, action) {
         approval_state: action.payload.approval_state !== undefined ? action.payload.approval_state : state.approval_state,
         awaiting_approval: action.payload.awaiting_approval !== undefined ? action.payload.awaiting_approval : state.awaiting_approval,
         approval_cycle_id: action.payload.approval_cycle_id !== undefined ? action.payload.approval_cycle_id : state.approval_cycle_id,
-        approval_decision_loading: false,
         ...(resetTokenState && {
             approval_token_loading: false,
             approval_token_ready: false,
+            approval_token_error: null,
+            approval_decision_loading: false,
             token_recovery_required: false,
             token_ready_cycle_id: null,
             token_ready_fix_id: null
@@ -149,6 +167,7 @@ function pipelineReducer(state, action) {
         awaiting_approval: action.payload.awaiting_approval !== undefined ? action.payload.awaiting_approval : state.awaiting_approval,
         approval_token_loading: false,
         approval_token_ready: false,
+        approval_token_error: null,
         token_recovery_required: false,
         token_ready_cycle_id: null,
         token_ready_fix_id: null,
