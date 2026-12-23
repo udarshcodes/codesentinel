@@ -47,13 +47,13 @@ function DashboardInner({ taskId, onComplete }) {
   const handleApprove = async () => {
     setApprovalError(null)
     const result = await approval.approve()
-    if (!result.success) setApprovalError(result.error)
+    if (!result.success && !result.error?.startsWith("Stale") && result.error !== "Aborted") setApprovalError(result.error)
   }
 
   const handleReject = async () => {
     setApprovalError(null)
     const result = await approval.reject()
-    if (!result.success) setApprovalError(result.error)
+    if (!result.success && !result.error?.startsWith("Stale") && result.error !== "Aborted") setApprovalError(result.error)
   }
 
   return (
@@ -69,7 +69,10 @@ function DashboardInner({ taskId, onComplete }) {
         tokenLoading={approval.tokenLoading}
         tokenReady={approval.tokenReady}
         tokenRecoveryRequired={approval.tokenRecoveryRequired}
-        onRecover={approval.recoverToken}
+        tokenError={approval.tokenError}
+        decisionLoading={approval.decisionLoading}
+        onRecover={() => { setApprovalError(null); void approval.recoverToken() }}
+        onRetry={() => { setApprovalError(null); void approval.retryToken() }}
       />
 
       {pipelineState.status === 'UNAUTHORIZED' && (
