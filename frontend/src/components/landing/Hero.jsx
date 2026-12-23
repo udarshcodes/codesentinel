@@ -1,7 +1,23 @@
 import React, { Suspense, useEffect, useRef } from 'react'
 import { ArrowRight } from 'lucide-react'
+import './SceneFallback.css'
 
 const Spline = React.lazy(() => import('@splinetool/react-spline'))
+
+// A CSS animation remains visible while the scene loads or if WebGL is unavailable.
+function SceneFallback() {
+  return (
+    <div className="scene-fallback" aria-hidden="true" data-testid="scene-fallback">
+      {Array.from({ length: 196 }, (_, index) => (
+        <span
+          key={index}
+          className="scene-fallback__tile"
+          style={{ '--tile-delay': `${-((index * 7) % 43) / 5}s` }}
+        />
+      ))}
+    </div>
+  )
+}
 
 // A failing WebGL renderer or scene download must not unmount the landing page.
 class SceneErrorBoundary extends React.Component {
@@ -12,7 +28,7 @@ class SceneErrorBoundary extends React.Component {
   }
 
   render() {
-    return this.state.failed ? null : this.props.children
+    return this.state.failed ? <SceneFallback /> : this.props.children
   }
 }
 
@@ -40,11 +56,13 @@ export default function Hero() {
       {/* Spline 3D Background */}
       <div className="absolute inset-0" ref={splineWrapperRef}>
         <SceneErrorBoundary>
-          <Suspense fallback={<div className="absolute inset-0 bg-hero-bg" />}>
+          <Suspense fallback={<SceneFallback />}>
             <Spline
               scene="https://prod.spline.design/Slk6b8kz3LRlKiyk/scene.splinecode"
               className="w-full h-full"
-            />
+            >
+              <SceneFallback />
+            </Spline>
           </Suspense>
         </SceneErrorBoundary>
       </div>

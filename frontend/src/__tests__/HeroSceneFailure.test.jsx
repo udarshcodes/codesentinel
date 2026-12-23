@@ -16,6 +16,7 @@ it('keeps the landing page usable when the 3D scene fails', async () => {
   render(<Hero />)
 
   await waitFor(() => expect(errorLog).toHaveBeenCalled())
+  expect(screen.getByTestId('scene-fallback').children).toHaveLength(196)
   expect(await screen.findByRole('button', { name: /analyze repository/i })).toBeTruthy()
   expect(screen.getByRole('heading', { name: /find potential risks/i })).toBeTruthy()
   expect(screen.getByRole('link', { name: /view on github/i })).toBeTruthy()
