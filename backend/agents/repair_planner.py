@@ -46,6 +46,8 @@ async def agent_repair_planner(state: PipelineState):
                         "description": str(issue.get("description") or issue.get("issue", ""))[:500],
                         "root_cause": str(issue.get("root_cause", ""))[:400],
                         "affected_files": issue.get("affected_files", [])[:5],
+                        "test_evidence": [{"node": test.get("node"), "diagnostic": str(test.get("diagnostic", ""))[:180]}
+                                          for test in issue.get("original_finding", {}).get("test_evidence", {}).get("tests", [])[:2]],
                         "original_finding": {k: v for k, v in issue.get("original_finding", {}).items()
                                              if k in {"file", "line", "rule", "tool", "package", "ecosystem", "recommended_version"}}}
                        for issue in batch]
@@ -90,7 +92,21 @@ Return ONLY valid JSON array:
                                       f"same-major release {finding['recommended_version']}; its OSV candidate scan found no advisories. "
                                       "Synchronize applicable lockfiles, verify compatibility, build, test and rescan. Do not downgrade or invent versions.")
     planned = {str(fix["issue_id"]) for fix in repair_plan}
+    # The verified OSV candidate is already a concrete repair plan. Keep it
+    # even when a mixed-language model planning batch omits the dependency.
     for issue in investigated_issues:
+        finding = issue.get("original_finding", {})
+        if ("id" in issue and str(issue["id"]) not in planned and
+                finding.get("ecosystem") in {"npm", "PyPI"} and finding.get("recommended_version")):
+            repair_plan.append({"issue_id": issue["id"], "issue_summary": issue.get("description", "Vulnerable dependency"),
+                                "proposed_action": f"Update {finding['package']} to verified compatible release {finding['recommended_version']}; synchronize lockfiles and validate.",
+                                "risk_level": "low-risk", "reasoning": "Registry and OSV evidence establish a candidate, not a compatibility guarantee."})
+    for issue in investigated_issues:
+        finding = issue.get("original_finding", {})
+        if "id" in issue and str(issue["id"]) not in planned and finding.get("tool") == "pytest_baseline":
+            repair_plan.append({"issue_id": issue["id"], "issue_summary": issue.get("description", "Existing test failure"),
+                                "proposed_action": "Repair the identified implementation symbol to satisfy its existing test contract without modifying tests.",
+                                "risk_level": "low-risk", "reasoning": "An existing test failed and directly calls this implementation."})
         if "id" in issue and issue.get("original_finding", {}).get("rule") == "B113" and str(issue.get("id")) not in planned:
             repair_plan.insert(0, {"issue_id": issue["id"], "issue_summary": "HTTP request has no finite timeout",
                                    "proposed_action": "Add a finite request timeout while preserving other request arguments.",
@@ -109,6 +125,11 @@ Return ONLY valid JSON array:
         "database",
         "drop table",
         "alter table",
+        "permission",
+        "access control",
+        "role",
+        "can_edit",
+        "can_delete",
     ]
 
     def classify_risk(fix: dict) -> str:
@@ -118,6 +139,7 @@ Return ONLY valid JSON array:
             + str(fix.get("proposed_action", ""))
             + str(issues_by_id.get(str(fix.get("issue_id")), {}).get("description", ""))
             + str(issues_by_id.get(str(fix.get("issue_id")), {}).get("issue", ""))
+            + str(issues_by_id.get(str(fix.get("issue_id")), {}).get("original_finding", {}).get("test_evidence", {}).get("tests", []))
         ).lower()
         for kw in HIGH_RISK_KEYWORDS:
             if kw in description:

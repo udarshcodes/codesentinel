@@ -167,6 +167,10 @@ async def agent_pr_author(state: PipelineState):
             material_files = sorted(all_modified)
             diff_result = run_isolated_subprocess(["git", "diff", "HEAD", "--stat"], cwd=trusted_workspace)
             title, desc = describe_material_changes(all_modified, diff_result.get("stdout", ""), needs_review)
+            if latest.get("test_suites"):
+                desc += "\n\n### Test suites\n" + "\n".join(
+                    f"- {str(suite.get('name', 'Suite'))[:120]}: {suite.get('status', 'UNKNOWN')}"
+                    for suite in latest["test_suites"])
             if latest.get("logs"):
                 desc += "\n\n### Validation diagnostics\n```text\n" + str(latest["logs"])[-6000:].replace("```", "~~~") + "\n```"
             if state.get("scanner_notes"):

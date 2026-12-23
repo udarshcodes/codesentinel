@@ -133,7 +133,8 @@ def run_sandboxed_subprocess(
     timeout: int = 60,
     max_memory_mb: int = 2048,
     max_output_bytes: int = 10 * 1024 * 1024,
-    network_disabled: bool = True
+    network_disabled: bool = True,
+    read_only_repo: bool = False
 ) -> Dict[str, Any]:
     """
     Safely executes an untrusted subprocess in a Docker sandbox.
@@ -158,6 +159,8 @@ def run_sandboxed_subprocess(
         raise ValueError("Must provide either cwd or repo_path")
 
     if not is_docker_available():
+        if read_only_repo:
+            return {"status": "UNAVAILABLE", "stdout": "", "stderr": "Read-only repository sandbox unavailable.", "returncode": -1}
         if env_type == "production":
             raise RuntimeError(
                 "Docker is required in production for sandboxing untrusted execution. "
@@ -221,10 +224,13 @@ def run_sandboxed_subprocess(
         "-e", "MAVEN_OPTS=-Duser.home=/tmp",
         "-e", "GRADLE_USER_HOME=/tmp/gradle",
         "-e", "SONAR_USER_HOME=/tmp/sonar",
-        "-v", f"{os.path.abspath(actual_cwd)}:/sandbox/repo",
+        "-v", f"{os.path.abspath(actual_cwd)}:/sandbox/repo" + (":ro" if read_only_repo else ""),
         "-w", "/sandbox/repo"
     ]
     
+    if read_only_repo:
+        docker_cmd.extend(["-e", "PYTHONDONTWRITEBYTECODE=1"])
+
     runtime = next((value for project, value in sorted(_project_runtimes.items(), key=lambda item: len(item[0]), reverse=True)
                     if os.path.commonpath([project, os.path.realpath(actual_cwd)]) == project), None)
     scanner_modules = {'bandit', 'pylint', 'flake8', 'semgrep'}
