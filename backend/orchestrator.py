@@ -49,6 +49,10 @@ class OrchestratorAgent:
             print("[Orchestrator] Validation infrastructure is unavailable; do not ask the LLM to repair application code.")
             return "pr_author"
 
+        if latest.get("retryable_failures") is False:
+            print("[Orchestrator] Failed tests have no attributable repair target; finishing for manual review.")
+            return "pr_author"
+
         if latest.get("unresolvable") or retry_count >= 3:
             print(
                 f"[Orchestrator] Validation FAILED after {retry_count} retries — "

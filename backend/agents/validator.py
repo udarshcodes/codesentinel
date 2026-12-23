@@ -203,6 +203,11 @@ async def agent_validator(state: PipelineState):
                 logs_list.append(f"[FAILED] {target_file} - TOML parse error: {error}")
                 all_passed = False
 
+        elif target_file == "requirements.txt":
+            # The root manifest has already been parsed and its dependencies
+            # prepared above. Do not count it as an unsupported file type.
+            logs_list.append(f"[PASSED] {target_file} - requirements parsed and dependency preparation completed")
+
         elif target_file.endswith(".json"):
             try:
                 json.loads(safe_read_text(repo_local_path, target_file))
@@ -258,14 +263,13 @@ async def agent_validator(state: PipelineState):
     pkg_paths = []
     for candidate in ["frontend/package.json", "backend/package.json", "package.json"]:
         p = os.path.join(repo_local_path, candidate.replace("/", os.sep))
-        if os.path.exists(p):
+        if safe_path_exists(repo_local_path, candidate):
             pkg_paths.append(p)
 
     for pkg_path in pkg_paths:
         build_cwd = os.path.dirname(pkg_path)
         try:
-            with open(pkg_path, "r", encoding="utf-8") as f:
-                pkg = json.load(f)
+            pkg = json.loads(safe_read_text(repo_local_path, os.path.relpath(pkg_path, repo_local_path)))
 
             from tools.node_dependencies import prepare_node_dependencies
             prepared = prepare_node_dependencies(build_cwd)
@@ -408,116 +412,95 @@ async def agent_validator(state: PipelineState):
 
     test_logs = ""
     suite_failed = False
-    tests_run = 0
+    test_suites = []
+    python_failure_logs = []
     if not build_passed:
         test_logs = "Tests skipped due to build failure. Validation failed."
     else:
-        # Dynamic test suite execution
-        knowledge_graph = state.get("knowledge_graph", {})
-        test_framework = knowledge_graph.get("test_framework", "")
+        # Discover actual project manifests and Python tests independently of
+        # the model's single-framework suggestion. Every recognized project
+        # gets a full test command; a hint cannot suppress another ecosystem.
+        from tools.test_evidence import has_python_tests
+        suites = []
+        if any(safe_path_exists(repo_local_path, path) for path in ("pyproject.toml", "setup.py", "requirements.txt")) or has_python_tests(repo_local_path):
+            suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no"], repo_local_path))
+        for pkg_path in pkg_paths:
+            relative = os.path.relpath(pkg_path, repo_local_path)
+            try:
+                pkg = json.loads(safe_read_text(repo_local_path, relative))
+                test = pkg.get("scripts", {}).get("test", "")
+                if test and 'echo "Error: no test specified"' not in test:
+                    suites.append((f"Node.js ({relative})", ["npm", "test"], os.path.dirname(pkg_path)))
+            except (ValueError, OSError):
+                # The build phase already reports malformed manifests.
+                continue
+        if safe_path_exists(repo_local_path, "go.mod"):
+            suites.append(("Go", ["go", "test", "./..."], repo_local_path))
+        if any(safe_path_exists(repo_local_path, path) for path in ("build.gradle", "build.gradle.kts")):
+            cmd = ["./gradlew", "test"] if safe_path_exists(repo_local_path, "gradlew") else ["gradle", "test"]
+            suites.append(("Gradle", cmd, repo_local_path))
+        elif safe_path_exists(repo_local_path, "pom.xml"):
+            suites.append(("Maven", ["mvn", "test"], repo_local_path))
+        if safe_path_exists(repo_local_path, "Cargo.toml"):
+            suites.append(("Rust", ["cargo", "test"], repo_local_path))
 
-        tests_run = 0
-
-        # Try executing configured test framework first
-        if test_framework:
+        test_framework = state.get("knowledge_graph", {}).get("test_framework", "")
+        if not suites and test_framework:
             cmd = _validate_and_parse_cmd(test_framework)
             if cmd:
-                # We skip venv creation for dynamically configured python tests to avoid complexity and reliance on pip.
-                # All tests should run purely through the isolated runner.
-                res = run_sandboxed_subprocess(cmd, cwd=repo_local_path, timeout=60)
-                
-                test_logs += f"\n[{test_framework} Results]\n{(res.get('stdout', '') + '\n' + res.get('stderr', ''))[-6000:]}\n"
-                
-                if res["status"] != "SUCCESS":
-                    suite_failed = True
-                    all_passed = False
-                tests_run += 1
+                suites.append((test_framework, cmd, repo_local_path))
             else:
-                test_logs += f"\nTest command '{test_framework}' was rejected by the command registry for security reasons.\n"
+                test_logs += "\nConfigured test command was rejected by the command registry.\n"
                 suite_failed = True
                 all_passed = False
 
-        if tests_run == 0:
-            # Intelligent fallback: Execute tests for all relevant ecosystems found
-            if os.path.exists(os.path.join(repo_local_path, "pyproject.toml")) or os.path.exists(os.path.join(repo_local_path, "setup.py")) or os.path.exists(os.path.join(repo_local_path, "requirements.txt")):
-                res = run_sandboxed_subprocess(["python", "-m", "pytest", "--tb=short", "-q"], cwd=repo_local_path, timeout=60)
-                test_logs += f"\n[Python Test Results]\n{(res.get('stdout', '') + '\n' + res.get('stderr', ''))[-6000:]}\n"
-                if res["status"] != "SUCCESS" and "no tests ran" not in test_logs.lower() and "zero tests" not in test_logs.lower():
-                    suite_failed = True
-                    all_passed = False
-                tests_run += 1
+        for label, cmd, cwd in suites:
+            res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
+            output = res.get("stdout", "") + "\n" + res.get("stderr", "")
+            status = res.get("status", "ERROR")
+            no_tests = bool(re.search(r"\b(?:ran\s+)?0\s+tests?\b|no tests ran|zero tests|no tests found|(?m:^# tests 0$)", output.lower()))
+            # 'go test ./...' can report no test files in *some* packages,
+            # while still executing tests in others.
+            if label == "Go" and "no test files" in output and not re.search(r"(?m)^ok\s", output):
+                no_tests = True
+            # Cargo may have a passing library suite and an empty doc-test suite.
+            if label == "Rust" and re.search(r"\b[1-9]\d* passed\b", output):
+                no_tests = False
+            effective_status = "NO_TESTS" if no_tests and (status == "SUCCESS" or res.get("returncode") == 5) else status
+            test_suites.append({"name": label, "status": effective_status,
+                                "logs": output[-6000:]})
+            test_logs += f"\n[{label} Test Results: {effective_status}]\n{output[-6000:]}\n"
+            if effective_status not in {"SUCCESS", "NO_TESTS"}:
+                suite_failed = True
+                all_passed = False
+                if label == "Python" or "pytest" in cmd:
+                    python_failure_logs.append(output)
+        if not suites:
+            test_logs += "\nNo recognized test frameworks found to execute.\n"
 
-            for candidate in ["frontend/package.json", "backend/package.json", "package.json"]:
-                p = os.path.join(repo_local_path, candidate.replace("/", os.sep))
-                if os.path.exists(p):
-                    try:
-                        with open(p, "r", encoding="utf-8") as f:
-                            pkg = json.load(f)
-                        if "scripts" in pkg and "test" in pkg["scripts"] and 'echo "Error: no test specified"' not in pkg["scripts"]["test"]:
-                            res = run_sandboxed_subprocess(["npm", "test"], cwd=os.path.dirname(p), timeout=60)
-                            test_logs += f"\n[Node.js Test Results in {candidate}]\n{(res.get('stdout', '') + '\n' + res.get('stderr', ''))[-6000:]}\n"
-                            if res["status"] != "SUCCESS":
-                                suite_failed = True
-                                all_passed = False
-                            tests_run += 1
-                    except Exception as e:
-                        test_logs += f"\n[Node.js Test Error in {candidate}] {e}\n"
-                        suite_failed = True
-                        all_passed = False
-
-            if os.path.exists(os.path.join(repo_local_path, "go.mod")):
-                res = run_sandboxed_subprocess(["go", "test", "./..."], cwd=repo_local_path, timeout=60)
-                test_logs += f"\n[Go Test Results]\n{(res.get('stdout', '') + '\n' + res.get('stderr', ''))[-6000:]}\n"
-                if res["status"] != "SUCCESS" and "no test files" not in test_logs.lower():
-                    suite_failed = True
-                    all_passed = False
-                tests_run += 1
-
-            if os.path.exists(os.path.join(repo_local_path, "build.gradle")) or os.path.exists(os.path.join(repo_local_path, "build.gradle.kts")):
-                cmd = ["./gradlew", "test"] if os.path.exists(os.path.join(repo_local_path, "gradlew")) else ["gradle", "test"]
-                res = run_sandboxed_subprocess(cmd, cwd=repo_local_path, timeout=60)
-                test_logs += f"\n[Gradle Test Results]\n{(res.get('stdout', '') + '\n' + res.get('stderr', ''))[-6000:]}\n"
-                if res["status"] != "SUCCESS":
-                    suite_failed = True
-                    all_passed = False
-                tests_run += 1
-            elif os.path.exists(os.path.join(repo_local_path, "pom.xml")):
-                res = run_sandboxed_subprocess(["mvn", "test"], cwd=repo_local_path, timeout=60)
-                test_logs += f"\n[Maven Test Results]\n{(res.get('stdout', '') + '\n' + res.get('stderr', ''))[-6000:]}\n"
-                if res["status"] != "SUCCESS":
-                    suite_failed = True
-                    all_passed = False
-                tests_run += 1
-
-            if os.path.exists(os.path.join(repo_local_path, "Cargo.toml")):
-                res = run_sandboxed_subprocess(["cargo", "test"], cwd=repo_local_path, timeout=60)
-                test_logs += f"\n[Rust Test Results]\n{(res.get('stdout', '') + '\n' + res.get('stderr', ''))[-6000:]}\n"
-                if res["status"] != "SUCCESS":
-                    suite_failed = True
-                    all_passed = False
-                tests_run += 1
-
-            if tests_run == 0:
-                test_logs += "\nNo recognized test frameworks found to execute.\n"
-
+    investigated_issues = state.get("investigated_issues", [])
+    from tools.test_evidence import failed_patch_ids
+    for failure in python_failure_logs:
+        failed_issue_ids.extend(failed_patch_ids(repo_local_path, failure, latest_attempts.values(), investigated_issues))
+    # Syntax/build and test evidence can overlap. Do not attribute an unrelated
+    # suite failure to whichever file happened to be the last patch.
+    failed_issue_ids = list(dict.fromkeys(i for i in failed_issue_ids if i is not None))
     retry_count = state.get("retry_count", 0)
     unresolvable = False
-    unresolvable_fixes = state.get("unresolvable_fixes", [])
-    touched_symbols = state.get("touched_symbols", {})
-
+    unresolvable_fixes = list(state.get("unresolvable_fixes", []))
+    touched_symbols = dict(state.get("touched_symbols", {}))
     if not all_passed or not build_passed or suite_failed:
-        if patches:
-            latest_patch = patches[-1]
-            issue_id = latest_patch.get("patch_id")
-            failure_summary = "\n".join(logs_list) + "\nTest Results:\n" + test_logs
-            if issue_id in touched_symbols:
-                touched_symbols[issue_id]["last_failure_reason"] = failure_summary
-
+        failed_test_logs = "\n".join(f"[{suite['name']}]\n{suite['logs']}" for suite in test_suites
+                                     if suite["status"] not in {"SUCCESS", "NO_TESTS"})
+        failure_summary = "\n".join(logs_list) + "\nFailed test results:\n" + failed_test_logs
+        for issue_id in failed_issue_ids:
+            key = issue_id if issue_id in touched_symbols else str(issue_id)
+            if key in touched_symbols:
+                touched_symbols[key] = {**touched_symbols[key], "last_failure_reason": failure_summary[-12000:]}
         retry_count += 1
-        if retry_count >= 3:
-            unresolvable = True
-            if patches:
-                unresolvable_fixes.append(patches[-1].get("patch_id", 0))
+        unresolvable = retry_count >= 3
+        if unresolvable:
+            unresolvable_fixes = list(dict.fromkeys(unresolvable_fixes + failed_issue_ids))
 
     new_validation_results = list(validation_results)
     files_validated = len({p.get("file") for p in latest_attempts.values()})
@@ -525,10 +508,6 @@ async def agent_validator(state: PipelineState):
 
     last_patch_id = patches[-1].get("patch_id", 0) if patches else 0
 
-    if not all_passed and not failed_issue_ids and patches:
-        failed_issue_ids.append(last_patch_id)
-
-    investigated_issues = state.get("investigated_issues", [])
     issue = next((i for i in investigated_issues if i.get("id") == last_patch_id), {})
     issue_desc = issue.get("description", str(issue))
 
@@ -543,7 +522,9 @@ async def agent_validator(state: PipelineState):
             "failed_issue_ids": failed_issue_ids,
             "build_failed": not build_passed,
             "suite_failed": suite_failed,
-            "tests_executed": tests_run > 0 and not suite_failed and not re.search(r"\b(?:ran\s+)?0\s+tests?\b|no tests ran|zero tests|no tests found", test_logs.lower()),
+            "tests_executed": any(suite["status"] == "SUCCESS" for suite in test_suites) and not suite_failed,
+            "test_suites": test_suites,
+            "retryable_failures": bool(failed_issue_ids),
             "issue_description": issue_desc,
         }
     )

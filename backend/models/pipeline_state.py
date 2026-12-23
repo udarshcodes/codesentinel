@@ -10,6 +10,7 @@ class PipelineState(TypedDict, total=False):
     static_findings: list
     scanners_failed: NotRequired[bool]
     scanner_notes: NotRequired[list]
+    baseline_test_status: NotRequired[str]
     investigated_issues: list
     dismissed_findings: NotRequired[list]
     uninvestigated_findings: NotRequired[list]

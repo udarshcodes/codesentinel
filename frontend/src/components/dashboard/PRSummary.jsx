@@ -197,6 +197,22 @@ export default function PRSummary({ state }) {
         </div>
       )}
 
+      {validationResults.at(-1)?.test_suites?.length > 0 && (
+        <div className="bg-background rounded-xl p-6 border border-border mb-6">
+          <h3 className="text-sm font-medium mb-3">Test suite results</h3>
+          {validationResults.at(-1).test_suites.map((suite, index) => (
+            <details key={index} className="border-t border-border py-2">
+              <summary className="cursor-pointer text-sm flex items-center justify-between gap-4">
+                <span>{suite.name}</span>
+                <span className={suite.status === 'SUCCESS' ? 'text-status-success' : 'text-status-warning'}>
+                  {suite.status === 'SUCCESS' ? 'Passed' : suite.status === 'NO_TESTS' ? 'No tests found' : suite.status}
+                </span>
+              </summary>
+              {suite.logs && <pre className="text-xs whitespace-pre-wrap break-words mt-3 max-h-64 overflow-auto">{suite.logs}</pre>}
+            </details>
+          ))}
+        </div>
+      )}
       {validationResults.at(-1)?.logs && <details className="bg-background rounded-xl p-6 border border-border mb-6">
         <summary className="cursor-pointer font-medium">Validation diagnostics</summary>
         <pre className="text-xs whitespace-pre-wrap break-words mt-3 max-h-96 overflow-auto">{validationResults.at(-1).logs}</pre>

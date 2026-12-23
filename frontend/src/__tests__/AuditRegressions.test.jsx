@@ -157,3 +157,18 @@ it('counts duplicate scanner evidence separately and does not claim security ver
   expect(screen.getAllByText('Not Run')).toHaveLength(2);
   expect(screen.queryByText('Unaccounted Detections:')).toBeNull();
 });
+
+it('shows separate test suite outcomes even when another suite failed', () => {
+  render(<PRSummary state={{status: 'NEEDS_REVIEW', patches: [{file:'app.py', applied:true}], pr_url:'https://github.com/example/repo/pull/1', validation_results: [{
+    passed: false, tests_executed: false, test_suites: [
+      {name: 'Python', status: 'FAILED', logs: '1 failed'},
+      {name: 'Node.js (package.json)', status: 'SUCCESS', logs: '4 passed'},
+      {name: 'Go', status: 'NO_TESTS', logs: 'no test files'}
+    ]
+  }]}} />);
+  expect(screen.getByText('Test suite results')).toBeTruthy();
+  expect(screen.getByText('Python')).toBeTruthy();
+  expect(screen.getByText('Node.js (package.json)')).toBeTruthy();
+  expect(screen.getByText('No tests found')).toBeTruthy();
+  expect(screen.getByText('Completed with Review Required')).toBeTruthy();
+});
