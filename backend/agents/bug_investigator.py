@@ -84,38 +84,11 @@ async def agent_bug_investigator(state: PipelineState):
     static_findings = list(state.get("static_findings", []))
     dependency_findings = state.get("dependency_findings", [])
 
-    # A passing static scan does not prove runtime correctness. Collect bounded
-    # baseline failures before repair planning, using the same isolated runner
-    # and wheel-only dependency preparation as validation.
-    baseline_update = {}
-    from tools.test_evidence import has_python_tests, enrich_findings
-    if has_python_tests(repo_local_path):
-        from tools.project_dependencies import prepare_python_dependencies
-        from tools.sandbox_runner import run_sandboxed_subprocess
-        notes = list(state.get("scanner_notes") or [])
-        baseline_status = "UNAVAILABLE"
-        try:
-            prepared = prepare_python_dependencies(repo_local_path)
-            if prepared.get("status") == "failed":
-                notes.append("Python baseline tests were not run: dependency preparation failed.")
-            else:
-                baseline = run_sandboxed_subprocess(
-                    ["python", "-m", "pytest", "--tb=short", "-q", "--color=no", "-p", "no:cacheprovider"],
-                    cwd=repo_local_path, timeout=60, read_only_repo=True, max_output_bytes=1_000_000)
-                logs = baseline.get("stdout", "") + "\n" + baseline.get("stderr", "")
-                if baseline.get("status") == "FAILED":
-                    baseline_status = "FAILED"
-                    static_findings = enrich_findings(repo_local_path, static_findings, logs)
-                    mapped = sum(bool(f.get("test_evidence")) for f in static_findings)
-                    notes.append(f"Python baseline tests failed; {mapped} findings have mapped test evidence. Unmapped failures still require validation review.")
-                elif baseline.get("status") == "SUCCESS":
-                    baseline_status = "SUCCESS"
-                    notes.append("Python baseline test command succeeded; final validation still runs all recognized suites.")
-                else:
-                    notes.append("Python baseline test execution was unavailable or timed out; no baseline pass is claimed.")
-        except Exception:
-            notes.append("Python baseline test execution could not be completed.")
-        baseline_update = {"static_findings": static_findings, "scanner_notes": notes, "baseline_test_status": baseline_status}
+    # Collect test contracts before planning, using bounded, network-isolated
+    # executions. Preparation never executes project install scripts.
+    from tools.test_evidence import collect_baseline_evidence, BASELINE_TOOLS
+    baseline_update = collect_baseline_evidence(repo_local_path, static_findings, state.get("scanner_notes") or [])
+    static_findings = baseline_update.get("static_findings", static_findings)
 
     all_findings = static_findings + dependency_findings
     investigated_issues = []
@@ -219,14 +192,44 @@ If no bugs, return: {{"found": false}}"""
         issue_desc = finding.get("issue", str(finding))
         file_path = finding.get("file", "")
 
+        # Cycle reports may be anchored to a test or to another module in
+        # the cycle. Select a real implementation path from the complete cycle
+        # rather than letting a model invent a path or confuse the two files.
+        identity = _finding_identity(finding)
+        if identity and identity[0] == "circular-import":
+            from tools.test_evidence import is_test_file
+            paths = []
+            for module in identity[1]:
+                for candidate in (module.replace(".", "/") + ".py", module.replace(".", "/") + "/__init__.py"):
+                    if not is_test_file(candidate) and safe_path_exists(repo_local_path, candidate):
+                        paths.append(candidate)
+                        break
+            if len(paths) >= 2:
+                if file_path in paths:
+                    paths.remove(file_path)
+                    paths.insert(0, file_path)
+                finding = {**finding, "file": paths[0], "cycle_files": paths}
+                investigated_issues.append({"id": idx, "description": "Circular import dependency: " + " -> ".join(paths + paths[:1]),
+                                             "severity": finding.get("severity", "high"), "category": "dependency",
+                                             "affected_files": paths, "original_finding": finding})
+                continue
+
+        # Keep corroborated maintainability-only scanner findings as advisory,
+        # rather than generating a second, riskier automatic deletion/refactor.
+        if str(finding.get("rule") or "").lower() in {"no-unused-vars", "r0915", "too-many-statements"}:
+            advisory = next((f for f in all_findings if f.get("file") == file_path and f.get("line") == finding.get("line") and
+                             f.get("tool") in {"dead_code_detector", "long_method_detector"}), None)
+            if advisory and not finding.get("test_evidence"):
+                finding = {**finding, "remediation_mode": "manual_review"}
+
         # Registry/OSV-confirmed manifest vulnerabilities are evidence, not a
         # model opinion about whether a package appears to be imported.
         verified_dependency = bool(finding.get("ecosystem") and finding.get("package") and
                                    finding.get("cve") not in (None, "", "N/A"))
-        if verified_dependency or finding.get("tool") == "pytest_baseline":
+        if verified_dependency or finding.get("tool") in BASELINE_TOOLS or finding.get("test_evidence"):
             investigated_issues.append({"id": idx, "description": issue_desc,
                                          "severity": finding.get("severity", "high"),
-                                         "category": "dependency" if verified_dependency else "functional",
+                                         "category": "dependency" if verified_dependency else finding.get("category", "functional"),
                                          "affected_files": [file_path], "original_finding": finding,
                                          **({"remediation_mode": "manual_review"} if finding.get("remediation_mode") == "manual_review" else {})})
             continue

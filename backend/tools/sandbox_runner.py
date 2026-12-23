@@ -228,6 +228,15 @@ def run_sandboxed_subprocess(
         "-w", "/sandbox/repo"
     ]
     
+    # Docker tmpfs defaults to noexec; Go test launches a generated binary.
+    # Isolate compiler output in an explicitly executable, bounded tmpfs.
+    # The root filesystem, capabilities and network policy remain unchanged.
+    if os.path.basename(cmd[0]) == "go" or (read_only_repo and os.path.basename(cmd[0]) == "cargo"):
+        docker_cmd.extend(["--tmpfs", "/sandbox/build:rw,exec,nosuid,nodev,size=1g,mode=1777"])
+        if os.path.basename(cmd[0]) == "go":
+            docker_cmd.extend(["-e", "GOTMPDIR=/sandbox/build"])
+        else:
+            docker_cmd.extend(["-e", "CARGO_TARGET_DIR=/sandbox/build/target"])
     if read_only_repo:
         docker_cmd.extend(["-e", "PYTHONDONTWRITEBYTECODE=1"])
 
