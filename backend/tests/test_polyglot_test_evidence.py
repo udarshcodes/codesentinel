@@ -190,3 +190,120 @@ def test_diagnostics_preserve_start_and_end():
     from tools.test_evidence import bounded_diagnostics
     value = bounded_diagnostics("first failure\n" + "x" * 10000 + "\nlast failure")
     assert len(value) <= 6000 and value.startswith("first failure") and value.endswith("last failure")
+
+
+def test_node_mountpoint_exists_before_readonly_docker_start_and_is_cleaned(polyglot):
+    import io
+    from tempfile import TemporaryDirectory
+    from unittest.mock import MagicMock
+    from tools.sandbox_runner import run_sandboxed_subprocess, register_node_dependencies
+    import tools.sandbox_runner as runner
+
+    repo = polyglot
+    # Use a sibling of the cloned repository, not a dependency tree in it.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(runner, "_node_dependencies", {})
+        with TemporaryDirectory() as dependencies:
+            register_node_dependencies(str(repo), dependencies)
+            target = repo / "node_modules"
+            def start(args, **kwargs):
+                node_command = "npm" in args
+                assert target.is_dir() == node_command
+                assert any(arg.endswith(":/sandbox/repo/node_modules:ro") for arg in args) == node_command
+                assert any(arg.startswith("/sandbox/repo/node_modules/.vite:") for arg in args) == node_command
+                proc = MagicMock()
+                proc.stdout = io.BytesIO(b"")
+                proc.stderr = io.BytesIO(b"")
+                proc.wait.return_value = 0
+                return proc
+            with patch.object(runner, "is_docker_available", return_value=True), patch.object(
+                runner.subprocess, "Popen", side_effect=start
+            ), patch.object(runner.subprocess, "run") as cleanup:
+                cleanup.return_value.returncode = 0
+                for command in (["npm", "test"], ["go", "test", "./..."], ["cargo", "test", "--locked"]):
+                    assert run_sandboxed_subprocess(command, cwd=str(repo), read_only_repo=True)["status"] == "SUCCESS"
+                    assert not target.exists()
+
+
+def test_node_mount_target_symlink_is_never_followed(polyglot):
+    from tempfile import TemporaryDirectory
+    import tools.sandbox_runner as runner
+    with TemporaryDirectory() as dependencies, patch.object(runner, "_node_dependencies", {}):
+        runner.register_node_dependencies(str(polyglot), dependencies)
+        target = polyglot / "node_modules"
+        target.symlink_to(dependencies, target_is_directory=True)
+        with patch.object(runner, "is_docker_available", return_value=True), patch.object(
+            runner.subprocess, "Popen"
+        ) as start, patch.object(runner.subprocess, "run") as cleanup:
+            cleanup.return_value.returncode = 0
+            result = runner.run_sandboxed_subprocess(["npm", "test"], cwd=str(polyglot), read_only_repo=True)
+        assert result["status"] == "ERROR"
+        assert "Unsafe node_modules" in result["stderr"]
+        assert not start.called and target.is_symlink()
+
+
+def test_docker_startup_failure_is_unavailable_and_diagnostic_visible(polyglot):
+    import io
+    from unittest.mock import MagicMock
+    import tools.sandbox_runner as runner
+    process = MagicMock()
+    process.stdout = io.BytesIO(b"")
+    process.stderr = io.BytesIO(b"docker: Error response from daemon: error mounting read-only file system")
+    process.wait.return_value = 125
+    with patch.object(runner, "is_docker_available", return_value=True), patch.object(
+        runner.subprocess, "Popen", return_value=process
+    ), patch.object(runner.subprocess, "run") as cleanup, patch(
+        "tools.node_dependencies.prepare_node_dependencies", return_value={"status": "ready"}
+    ):
+        cleanup.return_value.returncode = 0
+        result = collect_baseline_evidence(str(polyglot), [], [])
+    assert result["baseline_test_status"] == "UNAVAILABLE"
+    assert result["static_findings"] == []
+    assert any("error mounting read-only file system" in note for note in result["scanner_notes"])
+    assert not any("baseline tests failed" in note for note in result["scanner_notes"])
+
+
+def test_pre_edit_symbol_anchors_retry_with_multiple_patches_in_same_file(polyglot):
+    from tools.test_evidence import anchor_finding_symbols
+    findings = anchor_finding_symbols(str(polyglot), [
+        {"file": "js/runtime.js", "line": 2}, {"file": "js/runtime.js", "line": 5}
+    ])
+    assert [f["symbol"] for f in findings] == ["begin", "stop"]
+    implementation = polyglot / "js/runtime.js"
+    implementation.write_text("// Added lines\n" + implementation.read_text())
+    issues = [{"id": idx, "original_finding": f} for idx, f in enumerate(findings)]
+    patches = [{"patch_id": idx, "file": f["file"]} for idx, f in enumerate(findings)]
+    assert failed_patch_ids(str(polyglot), NODE_TAP, patches, issues, "Node.js (package.json)") == [0]
+
+
+def test_eval_compile_replacement_is_rejected():
+    from agents.code_generator import introduces_dynamic_execution_replacement
+    before = "def calculate(text):\n    return eval(text)\n"
+    after = "def calculate(text):\n    return eval(compile(text, '<formula>', 'eval'))\n"
+    assert introduces_dynamic_execution_replacement("formula.py", before, after)
+    assert not introduces_dynamic_execution_replacement("formula.py", before, before.replace("eval(text)", "int(text)"))
+
+
+def test_safe_walk_honors_caller_directory_pruning(polyglot):
+    from tools.safe_repo import safe_walk
+    for name in ("node_modules", "target", "vendor"):
+        (polyglot / name).mkdir()
+    visited = []
+    for root, dirs, _, _ in safe_walk(str(polyglot)):
+        dirs[:] = [d for d in dirs if d not in {"node_modules", "target", "vendor"}]
+        visited.append(root)
+    assert all(not root.endswith(("/node_modules", "/target", "/vendor")) for root in visited)
+
+
+@pytest.mark.asyncio
+async def test_maintainability_findings_are_advisory_not_dismissed(polyglot):
+    from agents.bug_investigator import agent_bug_investigator
+    findings = [
+        {"file": "js/runtime.js", "line": 1, "issue": "Duplicate function body", "tool": "duplicate_code_checker", "severity": "MEDIUM", "category": "quality"},
+        {"file": "index.html", "line": 1, "issue": "Deprecated HTML tag", "tool": "html_quality_checker", "severity": "LOW", "category": "quality"},
+    ]
+    with patch("tools.test_evidence.collect_baseline_evidence", return_value={}):
+        result = await agent_bug_investigator({"repo_local_path": str(polyglot), "static_findings": findings})
+    assert len(result["investigated_issues"]) == 2
+    assert all(issue["remediation_mode"] == "manual_review" for issue in result["investigated_issues"])
+    assert not result["dismissed_findings"]

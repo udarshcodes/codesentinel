@@ -71,7 +71,7 @@ def safe_walk(repo_root: str, topdown=True, onerror=None):
             except OSError:
                 pass
                 
-        yield root, safe_dirs, safe_files, symlinks
+        yield root, dirs, safe_files, symlinks
 
 def safe_read_text(repo_root: str, target_path: str, encoding="utf-8", errors="strict", max_bytes=None) -> str:
     """

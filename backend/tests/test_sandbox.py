@@ -429,3 +429,57 @@ def test_python_validation_toolchain(safe_repo_path):
         repo_path=safe_repo_path, timeout=30,
     )
     assert result["status"] == "SUCCESS", result
+
+
+def test_readonly_polyglot_baselines_execute_with_prepared_node_dependencies(safe_repo_path):
+    """Real OCI regression: all three baseline suites must execute and map."""
+    from pathlib import Path
+    from tools.test_evidence import collect_baseline_evidence
+    from tools.sandbox_runner import register_node_dependencies
+    import tools.sandbox_runner as runner
+
+    repo = Path(safe_repo_path)
+    (repo / "tests").mkdir()
+    (repo / "package.json").write_text('{"type":"module","scripts":{"test":"node --test tests/*.test.js"}}')
+    (repo / "logic.js").write_text("export function double(value) { return value; }\n")
+    (repo / "tests/logic.test.js").write_text(
+        'import assert from "node:assert/strict";\n'
+        'import test from "node:test";\n'
+        'import { double } from "../logic.js";\n'
+        'import { expected } from "sample-fixture";\n'
+        'test("double returns twice the input", () => assert.equal(double(3), expected));\n'
+    )
+    (repo / "go.mod").write_text("module example.invalid/polyglot\n\ngo 1.20\n")
+    (repo / "sample.go").write_text("package sample\nfunc Twice(n int) int { return n }\n")
+    (repo / "sample_test.go").write_text(
+        'package sample\nimport "testing"\n'
+        'func TestTwice(t *testing.T) { if Twice(3) != 6 { t.Fatal("not doubled") } }\n'
+    )
+    (repo / "Cargo.toml").write_text(
+        '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n[lib]\npath = "lib.rs"\n'
+    )
+    (repo / "Cargo.lock").write_text('version = 3\n\n[[package]]\nname = "sample"\nversion = "0.1.0"\n')
+    (repo / "lib.rs").write_text(
+        'pub fn twice(n: u32) -> u32 { n }\n'
+        '#[cfg(test)]\nmod tests {\n use super::*;\n #[test]\n fn doubles() { assert_eq!(twice(3), 6); }\n}\n'
+    )
+    original = {p.relative_to(repo): p.read_bytes() for p in repo.rglob("*") if p.is_file()}
+    with tempfile.TemporaryDirectory() as prepared, patch.object(runner, "_node_dependencies", {}):
+        modules = Path(prepared) / "node_modules"
+        (modules / ".vite").mkdir(parents=True)
+        (modules / ".vite-temp").mkdir()
+        package = modules / "sample-fixture"
+        package.mkdir()
+        (package / "package.json").write_text('{"name":"sample-fixture","type":"module","exports":"./index.js"}')
+        (package / "index.js").write_text("export const expected = 6;\n")
+        def prepare(cwd):
+            register_node_dependencies(cwd, str(modules))
+            return {"status": "ready"}
+        with patch("tools.node_dependencies.prepare_node_dependencies", side_effect=prepare):
+            result = collect_baseline_evidence(str(repo), [], [])
+    assert result["baseline_test_status"] == "FAILED", result["scanner_notes"]
+    assert {(f["file"], f["symbol"]) for f in result["static_findings"]} == {
+        ("logic.js", "double"), ("sample.go", "Twice"), ("lib.rs", "twice")
+    }, result["scanner_notes"]
+    assert not (repo / "node_modules").exists()
+    assert {p.relative_to(repo): p.read_bytes() for p in repo.rglob("*") if p.is_file()} == original

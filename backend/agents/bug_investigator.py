@@ -86,11 +86,11 @@ async def agent_bug_investigator(state: PipelineState):
 
     # Collect test contracts before planning, using bounded, network-isolated
     # executions. Preparation never executes project install scripts.
-    from tools.test_evidence import collect_baseline_evidence, BASELINE_TOOLS
+    from tools.test_evidence import collect_baseline_evidence, anchor_finding_symbols, BASELINE_TOOLS
     baseline_update = collect_baseline_evidence(repo_local_path, static_findings, state.get("scanner_notes") or [])
     static_findings = baseline_update.get("static_findings", static_findings)
 
-    all_findings = static_findings + dependency_findings
+    all_findings = anchor_finding_symbols(repo_local_path, static_findings + dependency_findings)
     investigated_issues = []
     dismissed_findings = []
     uninvestigated_findings = []
@@ -237,7 +237,7 @@ If no bugs, return: {{"found": false}}"""
         # Newer does not mean vulnerable. Keep update notices visible without
         # spending an LLM call or treating every major upgrade as a repair.
         update_notice = issue_desc.startswith("Outdated dependency:") and finding.get("cve") == "N/A"
-        heuristic_advisory = finding.get("tool") in {"dead_code_detector", "dead_file_checker", "css_quality_checker", "long_method_detector"}
+        heuristic_advisory = finding.get("tool") in {"dead_code_detector", "dead_file_checker", "css_quality_checker", "long_method_detector", "duplicate_code_checker", "html_quality_checker"}
         # A subprocess import is not evidence of command injection by itself.
         import_notice = finding.get("tool") == "bandit" and finding.get("rule") == "B404"
         if update_notice or heuristic_advisory or import_notice or finding.get("remediation_mode") == "manual_review":

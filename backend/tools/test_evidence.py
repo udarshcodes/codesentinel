@@ -176,6 +176,45 @@ def _definitions(source, pattern):
         yield match.group(1), source.count("\n", 0, match.start()) + 1, source.count("\n", 0, end) + (1 if index + 1 == len(matches) else 0)
 
 
+def anchor_finding_symbols(repo, findings):
+    """Record pre-edit function identities for later test-driven retries.
+
+    Use only unambiguous local function declarations. Original line numbers
+    cannot reliably be used after an earlier repair inserts/removes lines.
+    """
+    definitions_by_file = {}
+    anchored = []
+    patterns = {
+        ".js": r"^(?:export\s+)?(?:async\s+)?function\s+([\w$]+)\s*\(",
+        ".mjs": r"^(?:export\s+)?(?:async\s+)?function\s+([\w$]+)\s*\(",
+        ".cjs": r"^(?:async\s+)?function\s+([\w$]+)\s*\(",
+        ".ts": r"^(?:export\s+)?(?:async\s+)?function\s+([\w$]+)\s*\(",
+        ".go": r"^func\s+(\w+)\s*\(",
+        ".rs": r"^(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(",
+    }
+    for finding in findings:
+        path, line = finding.get("file"), finding.get("line")
+        if not path or not isinstance(line, int) or line < 1 or finding.get("symbol") or is_test_file(path):
+            anchored.append(finding)
+            continue
+        if path not in definitions_by_file:
+            suffix = os.path.splitext(path)[1]
+            if suffix == ".py":
+                _, tree = _parse(repo, path)
+                definitions_by_file[path] = [(node.name, node.lineno, node.end_lineno)
+                    for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))] if tree else []
+            elif suffix in patterns:
+                source = _read(repo, path)
+                if suffix == ".rs":
+                    source = re.split(r"(?m)^\s*#\[cfg\(test\)\]", source, maxsplit=1)[0]
+                definitions_by_file[path] = list(_definitions(source, patterns[suffix]))
+            else:
+                definitions_by_file[path] = []
+        candidates = [name for name, start, end in definitions_by_file[path] if start <= line <= end]
+        anchored.append({**finding, "symbol": candidates[0]} if len(candidates) == 1 else finding)
+    return anchored
+
+
 def _target(path, symbol, line, end_line, node, diagnostic, source):
     return {"file": path, "symbol": symbol, "line": line, "end_line": end_line,
             "tests": [{"node": node, "diagnostic": diagnostic[:700], "source": source[:2600]}]}
@@ -365,8 +404,10 @@ def collect_baseline_evidence(repo, findings, notes):
     for label, command, cwd, prepare in suites:
         status = "UNAVAILABLE"
         try:
-            if prepare and prepare(cwd).get("status") == "failed":
+            preparation = prepare(cwd) if prepare else {}
+            if preparation.get("status") == "failed":
                 notes.append(f"{label} baseline tests were not run: dependency preparation failed.")
+                notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(str(preparation.get('error', 'No preparation details available.')), 1200)}")
             else:
                 result = run_sandboxed_subprocess(command, cwd=cwd, timeout=90, read_only_repo=True, max_output_bytes=1_000_000)
                 logs = result.get("stdout", "") + "\n" + result.get("stderr", "")
@@ -378,11 +419,14 @@ def collect_baseline_evidence(repo, findings, notes):
                         updated = enrich_findings(repo, updated, logs, suite=label)
                         mapped = len(suite_failure_targets(repo, logs, suite=label))
                         notes.append(f"{label} baseline tests failed; {mapped} implementation symbols have mapped test evidence. Unmapped failures require validation review.")
+                        if not mapped:
+                            notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(logs.strip(), 1200) or 'No test output was captured.'}")
                 if status == "SUCCESS":
                     notes.append(f"{label} baseline test command succeeded; final validation still runs all recognized suites.")
                 elif status != "FAILED":
                     status = "UNAVAILABLE"
                     notes.append(f"{label} baseline test execution was unavailable or timed out; no baseline pass is claimed.")
+                    notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(logs.strip(), 1200) or 'No subprocess output was captured.'}")
         except Exception:
             status = "UNAVAILABLE"
             notes.append(f"{label} baseline test execution could not be completed.")
