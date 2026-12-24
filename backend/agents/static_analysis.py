@@ -427,10 +427,28 @@ async def agent_static_analysis(state: PipelineState):
                                         rel_path = os.path.relpath(
                                             file_path, repo_local_path
                                         ).replace("\\", "/")
+                                        # A passing, mapped test that checks the query-count
+                                        # contract can establish existing eager loading without an ORM.
+                                        from tools.python_batch_evidence import supported_batch_loop
+                                        latest = (state.get("validation_results") or [{}])[-1]
+                                        if any(s.get("name") == "Python" and s.get("status") == "SUCCESS"
+                                               for s in latest.get("test_suites", [])):
+                                            evidence = [i.get("original_finding", {}).get("test_evidence")
+                                                        for i in state.get("investigated_issues", [])
+                                                        if i.get("original_finding", {}).get("file") == rel_path]
+                                            if isinstance(node.iter, ast.Call) and any(
+                                                kw.arg and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                                                and any(supported_batch_loop(tree, node, child.attr, e) == kw.arg
+                                                        for e in evidence if e)
+                                                for kw in node.iter.keywords
+                                            ):
+                                                continue
                                         findings.append(
                                             {
                                                 "file": rel_path,
-                                                "issue": f"Potential N+1 query: Accessing '{child.attr}' on '{child.value.id}' inside a loop. Consider using joinedload or selectinload.",
+                                                "rule": "python-loop-lazy-attribute",
+                                                "relationship_attribute": child.attr,
+                                                "issue": f"Potential N+1 query: Accessing '{child.attr}' on '{child.value.id}' inside a loop. Inspect the existing query API and batch-loading contract; use ORM-specific APIs only when supported by the project.",
                                                 "tool": "ast_perf_checker",
                                                 "severity": "HIGH",
                                                 "line": child.lineno,

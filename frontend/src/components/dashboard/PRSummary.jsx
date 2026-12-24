@@ -84,7 +84,7 @@ export default function PRSummary({ state }) {
 
   const validationStatus = validationResults.at(-1)?.infrastructure_error ? "Environment Unavailable" : validationRan ? (allTestsPassed ? "Verified" : validationResults.at(-1)?.workspace_validated && validationResults.at(-1)?.tests_executed ? "Applied changes passed; repairs incomplete" : "Review Required") : "Not Run";
   const securityRan = securityVerified || state.completed_nodes?.includes("security_verifier") || state.last_completed_node === "security_verifier" || (state.security_retry_count || 0) > 0;
-  const securityStatus = securityVerified ? "Verified" : state.security_infrastructure_error ? "Coverage Incomplete" : state.security_verified === true && manualSecurity ? "Scan passed; manual review required" : securityRan ? "Review Required" : "Not Run";
+  const securityStatus = state.security_verification_pending ? "Not Run" : securityVerified ? "Verified" : state.security_infrastructure_error ? "Coverage Incomplete" : state.security_verified === true && manualSecurity ? "Scan passed; manual review required" : securityRan ? "Review Required" : "Not Run";
 
   const handleRetryPR = async () => {
     setIsRetrying(true);
@@ -245,7 +245,7 @@ export default function PRSummary({ state }) {
         </div>
       </div>
 
-      {state.security_retry_context?.length > 0 && (
+      {!state.security_verification_pending && state.security_retry_context?.length > 0 && (
         <details open className="bg-background rounded-xl p-6 border border-border mb-6">
           <summary className="cursor-pointer font-medium">Security verification diagnostics ({state.security_retry_context.length})</summary>
           <ul className="mt-3 space-y-3">

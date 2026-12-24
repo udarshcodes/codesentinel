@@ -27,3 +27,11 @@ def pipeline_outcome(state):
             or state.get('security_verified') is not True or not state.get('pr_url') or state.get('pr_error')):
         return 'NEEDS_REVIEW'
     return 'COMPLETED'
+
+
+def invalidated_security_evidence():
+    """Security evidence belongs to the workspace revision that was scanned."""
+    return {"security_verified": False, "security_retry_context": [],
+            "security_retry_issue_ids": [], "security_retryable": False,
+            "security_infrastructure_error": False,
+            "security_verification_pending": True}
