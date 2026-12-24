@@ -25,6 +25,13 @@ async def agent_static_analysis(state: PipelineState):
     repo_local_path = state.get("repo_local_path", "")
     findings = []
     scanners_failed = False
+    scanner_failures = []
+
+    def record_failure(tool, diagnostic):
+        detail = str(diagnostic or "No scanner report was returned.")[:2000]
+        scanner_failures.append({"tool": tool, "issue": f"{tool} verification incomplete: {detail}", "kind": "scanner_failure"})
+        scanner_notes.append(f"{tool} coverage incomplete: {detail}")
+
     scanner_notes = ["Semgrep uses the bundled baseline rules; this is not exhaustive security coverage."]
 
     if not repo_local_path or not os.path.exists(repo_local_path):
@@ -44,10 +51,12 @@ async def agent_static_analysis(state: PipelineState):
         if _scanner_execution_failed(result):
             scanners_failed = True
             print(f"Semgrep execution failed: {result.get('stderr')}")
+            record_failure('Semgrep', result.get('stderr') or result.get('status'))
         elif result.get("stdout"):
             data = json.loads(result["stdout"])
             if data.get("errors"):
                 scanners_failed = True
+                record_failure("Semgrep", json.dumps(data["errors"]))
             for hit in data.get("results", []):
                 findings.append(
                     {
@@ -65,6 +74,7 @@ async def agent_static_analysis(state: PipelineState):
     except Exception as e:
         scanners_failed = True
         print(f"Semgrep execution skipped or failed: {e}")
+        record_failure('Semgrep', str(e))
 
     if has_python:
         # 2. Bandit
@@ -77,6 +87,7 @@ async def agent_static_analysis(state: PipelineState):
             if _scanner_execution_failed(result):
                 scanners_failed = True
                 print(f"Bandit execution failed: {result.get('stderr')}")
+                record_failure('Bandit', result.get('stderr') or result.get('status'))
             elif result.get("stdout"):
                 data = json.loads(result["stdout"])
                 for hit in data.get("results", []):
@@ -101,12 +112,15 @@ async def agent_static_analysis(state: PipelineState):
         except Exception as e:
             scanners_failed = True
             print(f"Bandit execution skipped or failed: {e}")
+            record_failure('Bandit', str(e))
 
     # Use project tooling/configuration, not an incompatible global ESLint.
     eslint_findings, eslint_notes, eslint_failed = scan_eslint_projects(repo_local_path, run_sandboxed_subprocess)
     findings.extend(eslint_findings)
     scanner_notes.extend(eslint_notes)
     scanners_failed = scanners_failed or eslint_failed
+    if eslint_failed:
+        record_failure("ESLint", "; ".join(eslint_notes) or "No usable scanner report.")
 
     if has_python:
         # 4. Pylint
@@ -127,6 +141,7 @@ async def agent_static_analysis(state: PipelineState):
             if _scanner_execution_failed(result):
                 scanners_failed = True
                 print(f"Pylint execution failed: {result.get('stderr')}")
+                record_failure('Pylint', result.get('stderr') or result.get('status'))
             elif result.get("stdout"):
                 try:
                     start_idx = result["stdout"].find("[")
@@ -147,11 +162,13 @@ async def agent_static_analysis(state: PipelineState):
                                 "category": "quality",
                             }
                         )
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as error:
                     scanners_failed = True
+                    record_failure("Pylint", str(error))
         except Exception as e:
             scanners_failed = True
             print(f"Pylint execution skipped or failed: {e}")
+            record_failure('Pylint', str(e))
 
         # 5. Flake8
         try:
@@ -163,6 +180,7 @@ async def agent_static_analysis(state: PipelineState):
             if _scanner_execution_failed(result):
                 scanners_failed = True
                 print(f"Flake8 execution failed: {result.get('stderr')}")
+                record_failure('Flake8', result.get('stderr') or result.get('status'))
             elif result.get("stdout"):
                 for line in result["stdout"].splitlines():
                     parts = line.split(":", 3)
@@ -180,6 +198,7 @@ async def agent_static_analysis(state: PipelineState):
         except Exception as e:
             scanners_failed = True
             print(f"Flake8 execution skipped or failed: {e}")
+            record_failure('Flake8', str(e))
 
     # SonarQube needs an operator-provided server and cannot run in the default offline sandbox.
     if os.getenv("ENABLE_SONAR_SCAN") == "1":
@@ -193,6 +212,7 @@ async def agent_static_analysis(state: PipelineState):
             if result.get("status") != "SUCCESS":
                 scanners_failed = True
                 print(f"SonarQube execution failed: {result.get('stderr')}")
+                record_failure('SonarQube', result.get('stderr') or result.get('status'))
             else:
                 # Attempt to parse the SonarQube issues report if available
                 issues_report_rel = os.path.join(".scannerwork", "scanner-report", "issues-report.json")
@@ -228,6 +248,7 @@ async def agent_static_analysis(state: PipelineState):
         except Exception as e:
             scanners_failed = True
             print(f"SonarQube execution skipped or failed: {e}")
+            record_failure('SonarQube', str(e))
 
     else:
         scanner_notes.append("SonarQube was not run: no server is configured for the offline sandbox.")
@@ -242,37 +263,41 @@ async def agent_static_analysis(state: PipelineState):
 
     for gmdir in gomod_paths:
         try:
-            rel_gmdir = os.path.relpath(gmdir, repo_local_path).replace("\\", "/")
-            cmd_str = f"cd {rel_gmdir} && go vet ./..." if rel_gmdir != "." else "go vet ./..."
             result = run_sandboxed_subprocess(
-                ["sh", "-c", cmd_str],
-                repo_path=repo_local_path,
+                ["go", "vet", "./..."],
+                cwd=gmdir,
                 timeout=120,
             )
-            if _scanner_execution_failed(result):
+            diagnostics = []
+            unparsed = []
+            for line in result.get("stderr", "").splitlines():
+                if not line.strip() or line.startswith("# "):
+                    continue
+                match = re.match(r"^(.+?\.go):(\d+):(\d+):\s*(.+)$", line)
+                if not match:
+                    unparsed.append(line)
+                    continue
+                file, line_no, _, issue = match.groups()
+                absolute = os.path.abspath(os.path.join(gmdir, file))
+                if file.startswith("/sandbox/repo/"):
+                    absolute = os.path.abspath(os.path.join(gmdir, file.removeprefix("/sandbox/repo/")))
+                if os.path.commonpath([os.path.abspath(repo_local_path), absolute]) != os.path.abspath(repo_local_path):
+                    unparsed.append(line)
+                    continue
+                diagnostics.append({
+                    "file": os.path.relpath(absolute, repo_local_path).replace(os.sep, "/"),
+                    "issue": issue, "tool": "go_vet", "severity": "MEDIUM",
+                    "line": int(line_no), "category": "quality",
+                })
+            findings.extend(diagnostics)
+            reported_findings = result.get("status") == "FAILED" and result.get("returncode") == 1 and diagnostics and not unparsed
+            if not reported_findings and (_scanner_execution_failed(result) or result.get("status") == "FAILED"):
                 scanners_failed = True
-                print(f"Go vet execution failed: {result.get('stderr')}")
-            elif result.get("stderr"):
-                for line in result["stderr"].splitlines():
-                    parts = line.split(":", 3)
-                    if len(parts) >= 4 and parts[0].endswith(".go"):
-                        # parts[0] is relative to gmdir
-                        rel_file = os.path.relpath(
-                            os.path.join(gmdir, parts[0]), repo_local_path
-                        ).replace("\\", "/")
-                        findings.append(
-                            {
-                                "file": rel_file,
-                                "issue": parts[3].strip(),
-                                "tool": "go_vet",
-                                "severity": "MEDIUM",
-                                "line": int(parts[1]) if parts[1].isdigit() else 1,
-                                "category": "quality",
-                            }
-                        )
+                record_failure("Go vet", result.get("stderr") or result.get("status"))
         except Exception as e:
             scanners_failed = True
             print(f"go vet execution skipped or failed in {gmdir}: {e}")
+            record_failure('go vet', str(e))
 
     # 6c. Cargo Clippy (Rust static analysis)
     cargo_paths = []
@@ -284,16 +309,17 @@ async def agent_static_analysis(state: PipelineState):
 
     for cdir in cargo_paths:
         try:
-            rel_cdir = os.path.relpath(cdir, repo_local_path).replace("\\", "/")
-            cmd_str = f"cd {rel_cdir} && cargo clippy --message-format=json -- -W clippy::all" if rel_cdir != "." else "cargo clippy --message-format=json -- -W clippy::all"
             result = run_sandboxed_subprocess(
-                ["sh", "-c", cmd_str],
-                repo_path=repo_local_path,
+                ["cargo", "clippy", "--message-format=json", "--", "-W", "clippy::all"],
+                cwd=cdir,
                 timeout=180,
             )
             if _scanner_execution_failed(result):
                 scanners_failed = True
-                print(f"Cargo clippy execution failed: {result.get('stderr')}")
+                diagnostic = result.get("stderr") or result.get("status") or ""
+                if "cargo-clippy" in diagnostic and "not installed" in diagnostic:
+                    diagnostic = "Clippy is missing from the sandbox toolchain; rebuild and promote a sandbox image with the Clippy component."
+                record_failure("Cargo clippy", diagnostic)
             elif result.get("stdout"):
                 for json_line in result["stdout"].splitlines():
                     try:
@@ -328,6 +354,7 @@ async def agent_static_analysis(state: PipelineState):
         except Exception as e:
             scanners_failed = True
             print(f"Cargo clippy skipped or failed in {cdir}: {e}")
+            record_failure('Cargo clippy', str(e))
 
     # 7. Performance AST Checker (SQLAlchemy / ORM N+1)
 
@@ -404,6 +431,7 @@ async def agent_static_analysis(state: PipelineState):
                 except Exception as e:
                     scanners_failed = True
                     print(f"Error parsing {file_path} for AST perf check: {e}")
+                    record_failure('Error parsing source file', str(e))
 
     # 8. JS/TS Performance Checker (Prisma / Mongoose N+1)
 
@@ -449,6 +477,7 @@ async def agent_static_analysis(state: PipelineState):
                 except Exception as e:
                     scanners_failed = True
                     print(f"Error parsing {file_path} for JS perf check: {e}")
+                    record_failure('Error parsing source file', str(e))
 
     # 9. Memory Leak Detection — Python (open() without 'with')
     for root, dirs, files, _ in safe_walk(repo_local_path):
@@ -577,6 +606,7 @@ async def agent_static_analysis(state: PipelineState):
     except Exception as e:
         scanners_failed = True
         print(f"[StaticAnalysis] Circular dependency check failed: {e}")
+        record_failure('[StaticAnalysis] Circular dependency', str(e))
 
     # 12. Duplicate Code Detection (function body hashing)
     import hashlib
@@ -1453,7 +1483,7 @@ async def agent_static_analysis(state: PipelineState):
             seen.add(key)
             deduped_findings.append(f)
 
-    return {"static_findings": deduped_findings, "scanners_failed": scanners_failed, "scanner_notes": scanner_notes}
+    return {"static_findings": deduped_findings, "scanners_failed": scanners_failed, "scanner_notes": scanner_notes, "scanner_failures": scanner_failures}
 
 
 def _is_inside_with(tree, target_lineno: int) -> bool:

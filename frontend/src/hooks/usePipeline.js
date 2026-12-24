@@ -61,6 +61,8 @@ export function usePipeline(taskId) {
             scanner_notes: stateData.pipeline_state?.scanner_notes || [],
             scanners_failed: stateData.pipeline_state?.scanners_failed === true,
             security_verified: stateData.pipeline_state?.security_verified === true,
+            security_retry_context: stateData.pipeline_state?.security_retry_context || [],
+            security_infrastructure_error: stateData.pipeline_state?.security_infrastructure_error === true,
             retry_count: stateData.pipeline_state?.retry_count || 0,
             security_retry_count: stateData.pipeline_state?.security_retry_count || 0,
             security_retry_state: stateData.pipeline_state?.security_retry_state || 0,

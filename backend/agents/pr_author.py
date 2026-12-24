@@ -220,9 +220,11 @@ async def agent_pr_author(state: PipelineState):
             # 4. Open PR
             if state.get("security_retry_context"):
                 unresolved = state.get("security_retry_context", [])
-                desc += "\n\n### ⚠️ Unresolved Security Risks\nThe following security issues could not be automatically verified/repaired after retries:\n"
+                desc += "\n\n### ⚠️ Security Verification Diagnostics\nThe following residual findings or coverage gaps require review:\n"
                 for u in unresolved:
-                    desc += f"- **{u.get('severity', 'Risk')}**: {u.get('issue', str(u))}\n"
+                    label = "Coverage incomplete" if u.get("kind") == "scanner_failure" else u.get("severity", "Risk")
+                    location = f" ({u['file']}:{u.get('line', '?')})" if u.get("file") else ""
+                    desc += f"- **{label}**{location}: {u.get('issue', str(u))}\n"
 
             pr_url = open_pull_request(
                 repo_name=github_data["repo_name"],

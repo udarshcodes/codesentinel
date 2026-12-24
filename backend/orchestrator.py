@@ -95,6 +95,10 @@ class OrchestratorAgent:
             )
             return "pr_author"
 
+        if state.get("security_infrastructure_error"):
+            print("[Orchestrator] Security scan coverage incomplete; finish with review rather than retry application-code generation.")
+            return "pr_author"
+
         if security_retry_count >= 3:
             remaining_vulns = len(security_retry_context)
             print(

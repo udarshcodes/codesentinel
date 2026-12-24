@@ -1,3 +1,4 @@
+import pytest
 import os
 import sys
 import unittest
@@ -26,3 +27,19 @@ class TestValidatorHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("label,output,status,returncode,expected", [
+    ("Node.js (package.json)", "TAP version 13\n# Subtest: no tests found in empty fixture\nok 1\n1..12\n# tests 12\n# suites 0\n# pass 12\n# fail 0\n# skipped 0", "SUCCESS", 0, "SUCCESS"),
+    ("Node.js (package.json)", "1..0\n# tests 0\n# suites 0\n# pass 0", "SUCCESS", 0, "NO_TESTS"),
+    ("Node.js (package.json)", "# tests 12\n# pass 11\n# fail 1", "FAILED", 1, "FAILED"),
+    ("Node.js (package.json)", "ℹ tests 12\nℹ pass 12", "SUCCESS", 0, "SUCCESS"),
+    ("Rust", "test result: ok. 3 passed; 0 failed;\ntest result: ok. 0 passed; 0 failed;", "SUCCESS", 0, "SUCCESS"),
+    ("Rust", "test result: ok. 0 passed; 0 failed;", "SUCCESS", 0, "NO_TESTS"),
+    ("Go", "? example/empty [no test files]\nok example/tests 0.01s", "SUCCESS", 0, "SUCCESS"),
+    ("Go", "? example/empty [no test files]", "SUCCESS", 0, "NO_TESTS"),
+    ("Python", "no tests ran in 0.01s", "FAILED", 5, "NO_TESTS"),
+])
+def test_runner_summary_status(label, output, status, returncode, expected):
+    from agents.validator import classify_test_suite_status
+    assert classify_test_suite_status(label, {"stdout": output, "stderr": "", "status": status, "returncode": returncode}) == expected
