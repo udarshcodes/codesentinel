@@ -202,3 +202,21 @@ it('distinguishes missing scanner coverage from residual vulnerabilities after p
   expect(screen.getByText('Residual finding')).toBeTruthy();
   expect(screen.getByText('Draft Pull Request Created')).toBeTruthy();
 });
+
+it('shows matching functional test evidence independently of residual security findings', () => {
+  const state = {
+    status: 'NEEDS_REVIEW', security_verified: false, material_files: ['app.py', 'web.js'],
+    investigated_issues: [
+      {id: 1, description: 'Mapped Python failure', severity: 'high', original_finding: {file: 'app.py', category: 'functional', test_evidence: {suite: 'Python', tests: [{node: 'test_app.py::test_behavior'}]}}},
+      {id: 2, description: 'Unexecuted Node suite', severity: 'high', original_finding: {file: 'web.js', category: 'functional', test_evidence: {suite: 'Node.js (package.json)', tests: [{node: 'test.js'}]}}},
+      {id: 3, description: 'Security finding', severity: 'high', original_finding: {file: 'app.py', category: 'security', test_evidence: {suite: 'Python', tests: [{node: 'test_app.py::test_behavior'}]}}}
+    ],
+    patches: [1, 2, 3].map(patch_id => ({patch_id, applied: true})),
+    validation_results: [{passed: true, tests_executed: true, test_suites: [{name: 'Python', status: 'SUCCESS'}, {name: 'Node.js (package.json)', status: 'NO_TESTS'}]}]
+  };
+  render(<FindingsPanel state={state} />);
+  fireEvent.change(screen.getByRole('combobox', {name: 'Filter status'}), {target: {value: 'tests passed'}});
+  expect(screen.getByText('Mapped Python failure')).toBeTruthy();
+  expect(screen.queryByText('Unexecuted Node suite')).toBeNull();
+  expect(screen.queryByText('Security finding')).toBeNull();
+});

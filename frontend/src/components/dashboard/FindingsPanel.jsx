@@ -16,7 +16,7 @@ function normalizeSeverity(severity) {
 function issueEvidence(state, id) {
   const attempts = (state.patches || []).filter(p => String(p.patch_id ?? p.issue_id ?? p.issue) === String(id))
   const validation = state.validation_results?.at(-1)
-  return {attempted: attempts.length > 0, applied: attempts.some(p => p.applied), validationRan: !!validation,
+  return {attempted: attempts.length > 0, applied: attempts.some(p => p.applied && !p.excluded_from_validation), validationRan: !!validation,
     validationPassed: validation?.passed === true && validation.tests_executed !== false && !(validation.failed_issue_ids || []).some(failed => String(failed) === String(id))}
 }
 
@@ -36,7 +36,7 @@ export default function FindingsPanel({ state }) {
   const allIssues = useMemo(() => {
     let issues = []
     
-    const resolveStatus = (issueId, initialStatus) => {
+    const resolveStatus = (issueId, initialStatus, finding) => {
       if (!issueId && issueId !== 0) return initialStatus
       
       if (state.unplanned_issue_ids?.some(id => String(id) === String(issueId))) return 'Needs Review'
@@ -44,7 +44,18 @@ export default function FindingsPanel({ state }) {
       if (evidence.attempted) {
         if (!evidence.applied) return 'Rejected'
         if (!evidence.validationRan) return 'Applied'
-        return evidence.validationPassed && state.security_verified === true && !state.scanners_failed ? 'Fixed' : 'Needs Review'
+        if (evidence.validationPassed && state.security_verified === true && !state.scanners_failed) return 'Fixed'
+        const validation = state.validation_results?.at(-1)
+        const test = finding?.test_evidence
+        // Test-backed functional findings can show their own evidence without
+        // claiming unrelated scanner risks have been resolved.
+        const suiteValidated = (validation?.passed === true || validation?.workspace_validated === true) &&
+          validation.tests_executed === true && !(validation.failed_issue_ids || []).some(failed => String(failed) === String(issueId))
+        const tested = finding?.category?.toLowerCase() === 'functional' && test?.suite && test.tests?.length > 0 &&
+          suiteValidated && !validation.build_failed && !validation.suite_failed && !validation.infrastructure_error &&
+          validation.test_suites?.some(suite => suite.name === test.suite && suite.status === 'SUCCESS') &&
+          (!Array.isArray(state.material_files) || state.material_files.includes(finding.file))
+        return tested ? 'Tests Passed' : 'Needs Review'
       }
 
       const isTerminal = ['COMPLETED', 'NEEDS_REVIEW', 'FAILED'].includes(state.status)
@@ -80,7 +91,7 @@ export default function FindingsPanel({ state }) {
           description: issue.description || issue.root_cause || issue.original_finding?.issue || 'No description provided.',
           file: issue.affected_files?.[0] || issue.file || issue.original_finding?.file || 'unknown',
           line: issue.line || issue.location || issue.original_finding?.line || null,
-          status: issue.remediation_mode === 'manual_review' ? (['high', 'critical', 'unrated'].includes(normalizeSeverity(issue.severity ?? issue.original_finding?.severity)) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Confirmed'),
+          status: issue.remediation_mode === 'manual_review' ? ((issue.review_required || ['high', 'critical', 'unrated'].includes(normalizeSeverity(issue.severity ?? issue.original_finding?.severity))) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Confirmed', issue.original_finding),
           evidence: issue.evidence || issue.original_finding?.evidence || '',
           remediation: issue.remediation_reason || issue.original_finding?.remediation_reason || issue.remediation || issue.suggested_fix || (issue.remediation_mode === 'manual_review' ? 'This finding requires manual review; no verified automatic repair was applied.' : '')
         })
@@ -106,7 +117,7 @@ export default function FindingsPanel({ state }) {
           description: f.description || f.issue || 'No description provided.',
           file: f.file || 'unknown',
           line: f.line || null,
-          status: f.remediation_mode === 'manual_review' ? (['high', 'critical', 'unrated'].includes(normalizeSeverity(f.severity)) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Identified'),
+          status: f.remediation_mode === 'manual_review' ? (['high', 'critical', 'unrated'].includes(normalizeSeverity(f.severity)) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Identified', f),
           evidence: f.evidence || '',
           remediation: f.remediation_reason || f.remediation || f.suggested_fix || ''
         })
@@ -147,6 +158,7 @@ export default function FindingsPanel({ state }) {
     low: allIssues.filter(i => i.severity === 'low').length,
     unrated: allIssues.filter(i => i.severity === 'unrated').length,
     resolved: allIssues.filter(i => i.status === 'Fixed').length,
+    tested: allIssues.filter(i => i.status === 'Tests Passed').length,
     review: allIssues.filter(i => i.status === 'Needs Review').length,
     isRemediationCandidates: state.investigated_issues?.length > 0
   }
@@ -167,6 +179,7 @@ export default function FindingsPanel({ state }) {
   const getStatusBadge = (status) => {
     const s = status.toLowerCase()
     if (s === 'fixed') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-success"><CheckCircle2 className="w-4 h-4"/> Fixed</span>
+    if (s === 'tests passed') return <span title="Mapped baseline test suite passed; independent security review may remain." className="flex items-center gap-1.5 text-sm font-medium text-status-success"><CheckCircle2 className="w-4 h-4"/> Tests Passed</span>
     if (s === 'needs review') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-warning"><AlertCircle className="w-4 h-4"/> Needs Review</span>
     if (s === 'rejected' || s === 'unresolved') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-error"><div className="w-1.5 h-1.5 rounded-full bg-[#EF4444]"></div> {status}</span>
     return <span className="flex items-center gap-1.5 text-sm font-medium text-foreground"><div className="w-1.5 h-1.5 rounded-full bg-primary/50"></div> {status}</span>
@@ -214,6 +227,13 @@ export default function FindingsPanel({ state }) {
             <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">Resolved</span>
             <span className="font-medium text-status-success">{counts.resolved}</span>
           </div>
+          {counts.tested > 0 && <>
+            <div className="w-px h-8 bg-border"></div>
+            <div className="flex flex-col">
+              <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">Tests Passed</span>
+              <span className="font-medium text-status-success">{counts.tested}</span>
+            </div>
+          </>}
           <div className="w-px h-8 bg-border"></div>
           <div className="flex flex-col">
             <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">Needs Review</span>
@@ -250,6 +270,7 @@ export default function FindingsPanel({ state }) {
               <option value="identified">Identified</option>
               <option value="confirmed">Confirmed</option>
               <option value="fixed">Fixed</option>
+              <option value="tests passed">Tests Passed</option>
               <option value="needs review">Needs Review</option>
               <option value="unresolved">Unresolved</option>
               <option value="rejected">Rejected</option>
