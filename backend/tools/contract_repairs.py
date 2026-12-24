@@ -1,0 +1,210 @@
+"""Narrow repairs for operations with source-backed behavioral contracts."""
+import ast
+from collections import Counter
+import re
+
+from tools.finding_identity import _finding_identity
+
+
+def _patch(source, old, new):
+    if old and source.count(old) == 1 and old != new:
+        return f"<<<SEARCH>>>\n{old}\n<<<REPLACE>>>\n{new}\n<<<END>>>"
+    return None
+
+
+def native_echo_patch(source, finding):
+    """Replace a simple captured echo with literal text, not another process."""
+    identity = _finding_identity(finding)
+    if not identity or identity[0] != "shell-execution":
+        return None
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    imports = [alias for node in tree.body if isinstance(node, ast.Import)
+               for alias in node.names if alias.name == "subprocess" and not alias.asname]
+    if len(imports) != 1:
+        return None
+    # Do not assume the subprocess binding when the module shadows it.
+    if any(isinstance(n, ast.Name) and n.id == "subprocess" and not isinstance(n.ctx, ast.Load)
+           or isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "subprocess" and not isinstance(n.ctx, ast.Load)
+           or isinstance(n, ast.arg) and n.arg == "subprocess"
+           or isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == "subprocess"
+           or isinstance(n, ast.alias) and n is not imports[0] and
+           (n.asname or n.name.split(".")[0]) == "subprocess" for n in ast.walk(tree)):
+        return None
+    symbol = finding.get("symbol")
+    matches = []
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.decorator_list:
+            continue
+        if symbol and fn.name != symbol:
+            continue
+        body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+        if len(body) != 1 or not isinstance(body[0], ast.Return):
+            continue
+        call = body[0].value
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr != "run":
+            continue
+        if not isinstance(call.func.value, ast.Name) or call.func.value.id != "subprocess" or len(call.args) != 1:
+            continue
+        if not symbol and not (call.lineno <= finding["line"] <= call.end_lineno):
+            continue
+        if len(call.keywords) != 3 or any(not isinstance(k.value, ast.Constant) for k in call.keywords):
+            continue
+        options = {k.arg: k.value.value for k in call.keywords}
+        if set(options) != {"shell", "text", "capture_output"} or options["text"] is not True or options["capture_output"] is not True:
+            continue
+        arg = call.args[0]
+        label = None
+        if options["shell"] is True and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add):
+            if isinstance(arg.left, ast.Constant) and arg.left.value == "echo ":
+                label = arg.right
+        elif options["shell"] is False and isinstance(arg, (ast.List, ast.Tuple)) and len(arg.elts) == 2:
+            if isinstance(arg.elts[0], ast.Constant) and arg.elts[0].value == "echo":
+                label = arg.elts[1]
+        if not isinstance(label, ast.Name) or label.id not in {a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}:
+            continue
+        old = ast.get_source_segment(source, call)
+        original_args = ast.get_source_segment(source, arg)
+        if not original_args:
+            continue
+        new = f'subprocess.CompletedProcess(args={original_args}, returncode=0, stdout={label.id} + "\\n", stderr="")'
+        matches.append(_patch(source, old, new))
+    return matches[0] if len(matches) == 1 else None
+
+
+_IDENT = r"[A-Za-z_$][\w$]*"
+
+
+def js_contract_patch(source, finding):
+    """Only repair simple function bodies with matching read-only test evidence."""
+    evidence = finding.get("test_evidence") or {}
+    symbol = evidence.get("symbol")
+    if not symbol or not re.fullmatch(_IDENT, symbol) or not str(evidence.get("suite", "")).startswith("Node.js"):
+        return None
+    tests = "\n".join(str(test.get("source") or "") + "\n" + str(test.get("node") or "")
+                      for test in evidence.get("tests", []))
+    arithmetic = _js_arithmetic_patch(source, symbol, tests)
+    if arithmetic:
+        return arithmetic
+    pattern = (r"(?m)^\s*(?:export\s+)?function\s+" + re.escape(symbol) +
+               r"\s*\(\s*(" + _IDENT + r")\s*,\s*(" + _IDENT + r")\s*\)\s*\{\s*([^{}]+?)\s*\}")
+    matches = list(re.finditer(pattern, source))
+    if len(matches) != 1:
+        return None
+    first, second, body = matches[0].groups()
+    if "textContent" in tests and "innerHTML" in tests:
+        assignment = re.fullmatch(re.escape(first) + r"\.innerHTML\s*=\s*" + re.escape(second) + r"\s*;", body)
+        if assignment:
+            return _patch(source, body, f"{first}.textContent = {second};")
+    # A percentage test is evidence to scale a direct multiplication; no
+    # rounding or currency precision behavior can be inferred from it.
+    if re.search(r"\bpercentage\b", tests, re.I) and re.search(r"percent|rate", second, re.I):
+        if re.fullmatch(r"return\s+" + re.escape(first) + r"\s*\*\s*" + re.escape(second) + r"\s*;", body):
+            return _patch(source, body, f"return {first} * ({second} / 100);")
+    return None
+
+
+def _js_arithmetic_patch(source, symbol, tests):
+    # Only the direct eval of a single argument in an explicitly arithmetic
+    # calculator, with a test that expects calls to be rejected.
+    if "assert.throws" not in tests or not re.search(r"\b(arithmetic|calculator)\b", tests, re.I):
+        return None
+    pattern = (r"(?m)^\s*//[^\n]*(?i:\barithmetic\b)[^\n]*\n"
+               r"(?:export\s+)?function\s+" + re.escape(symbol) +
+               r"\s*\(\s*(" + _IDENT + r")\s*\)\s*\{\s*(return\s+eval\(\1\)\s*;)\s*\}")
+    matches = list(re.finditer(pattern, source))
+    if len(matches) != 1:
+        return None
+    arg, old = matches[0].groups()
+    # Avoid binding a generated local name over the original parameter.
+    if arg in {"tokens", "position", "tokenPattern", "match", "take", "primary", "power", "unary", "signed", "product", "sum", "value", "Number", "SyntaxError"}:
+        return None
+    new = r"""if (typeof ARG !== "string" || ARG.length > 2048) {
+    throw new SyntaxError("Expected a bounded arithmetic expression");
+  }
+  const tokens = [];
+  const tokenPattern = /\s+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|\*\*|\+\+|--|[()+\-*/%]/y;
+  let position = 0;
+  while (position < ARG.length) {
+    tokenPattern.lastIndex = position;
+    const match = tokenPattern.exec(ARG);
+    if (!match) throw new SyntaxError("Invalid arithmetic token");
+    position = tokenPattern.lastIndex;
+    if (match[0].trim()) tokens.push(match[0]);
+  }
+  position = 0;
+  function take(token) {
+    if (tokens[position] !== token) return false;
+    position++;
+    return true;
+  }
+  function primary() {
+    if (take("(")) {
+      const value = sum();
+      if (!take(")")) throw new SyntaxError("Expected closing parenthesis");
+      return value;
+    }
+    const token = tokens[position++];
+    if (!token || !/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(token)) {
+      throw new SyntaxError("Expected number");
+    }
+    return Number(token);
+  }
+  function power() {
+    const value = primary();
+    return take("**") ? value ** unary() : value;
+  }
+  function signed() {
+    if (take("+")) return +signed();
+    if (take("-")) return -signed();
+    const value = primary();
+    if (tokens[position] === "**") throw new SyntaxError("Parenthesize unary exponent base");
+    return value;
+  }
+  function unary() {
+    if (take("+")) return +signed();
+    if (take("-")) return -signed();
+    return power();
+  }
+  function product() {
+    let value = unary();
+    while (true) {
+      if (take("*")) value *= unary();
+      else if (take("/")) value /= unary();
+      else if (take("%")) value %= unary();
+      else return value;
+    }
+  }
+  function sum() {
+    let value = product();
+    while (true) {
+      if (take("+")) value += product();
+      else if (take("-")) value -= product();
+      else return value;
+    }
+  }
+  const value = sum();
+  if (position !== tokens.length) throw new SyntaxError("Unexpected arithmetic token");
+  return value;"""
+    new = re.sub(r"\bARG\b", lambda _: arg, new)
+    return _patch(source, old, new)
+
+
+def introduces_destructive_dom_clear(path, before, after):
+    """Reject new adjacent writes that erase the text just rendered."""
+    if not path.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
+        return False
+    pattern = re.compile(
+        r"(?m)^\s*(" + _IDENT + r")\.textContent\s*=\s*[^;\n]+;\s*\1\.(?:innerHTML|textContent)\s*=\s*(?:\"\"|'')\s*;"
+    )
+    return bool(Counter(pattern.findall(after)) - Counter(pattern.findall(before)))
+
+
+def introduces_scanner_suppression(before, after):
+    """Do not let a repair obtain scan clearance by adding ignore directives."""
+    pattern = re.compile(r"(?im)(?:#|//|/\*|<!--)\s*(?:nosec\b|nosemgrep\b|noqa\b|"
+                         r"eslint-disable(?:-next-line|-line)?\b|pylint\s*:\s*disable\b)")
+    return bool(Counter(m.group().lower() for m in pattern.finditer(after)) -
+                Counter(m.group().lower() for m in pattern.finditer(before)))

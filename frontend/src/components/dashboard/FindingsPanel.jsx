@@ -39,7 +39,12 @@ export default function FindingsPanel({ state }) {
       if (evidence.attempted) {
         if (!evidence.applied) return 'Rejected'
         if (!evidence.validationRan) return 'Applied'
-        if (evidence.validationPassed && state.security_verified === true && !state.scanners_failed) return 'Fixed'
+        const material = !Array.isArray(state.material_files) || state.material_files.includes(finding?.file)
+        if (evidence.validationPassed && material && !state.security_verification_pending && !state.scanners_failed && !state.security_infrastructure_error &&
+          state.scan_cleared_issue_ids?.some(id => String(id) === String(issueId))) return 'Scan Cleared'
+        // Retain historical reports, but new reports must carry finding-level evidence.
+        if (!Array.isArray(state.scan_cleared_issue_ids) && evidence.validationPassed && material && !state.security_verification_pending &&
+          state.security_verified === true && !state.scanners_failed) return 'Fixed'
         const validation = state.validation_results?.at(-1)
         const test = finding?.test_evidence
         // Test-backed functional findings can show their own evidence without
@@ -151,7 +156,7 @@ export default function FindingsPanel({ state }) {
     medium: allIssues.filter(i => i.severity === 'medium').length,
     low: allIssues.filter(i => i.severity === 'low').length,
     unrated: allIssues.filter(i => i.severity === 'unrated').length,
-    resolved: allIssues.filter(i => i.status === 'Fixed').length,
+    resolved: allIssues.filter(i => ['Fixed', 'Scan Cleared'].includes(i.status)).length,
     tested: allIssues.filter(i => i.status === 'Tests Passed').length,
     review: allIssues.filter(i => i.status === 'Needs Review').length,
     isRemediationCandidates: state.investigated_issues?.length > 0
@@ -173,6 +178,7 @@ export default function FindingsPanel({ state }) {
   const getStatusBadge = (status) => {
     const s = status.toLowerCase()
     if (s === 'fixed') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-success"><CheckCircle2 className="w-4 h-4"/> Fixed</span>
+    if (s === 'scan cleared') return <span title="The contributing scanners no longer report this finding and validation passed; this is not proof of complete security." className="flex items-center gap-1.5 text-sm font-medium text-status-success"><CheckCircle2 className="w-4 h-4"/> Scan Cleared</span>
     if (s === 'tests passed') return <span title="Mapped baseline test suite passed; independent security review may remain." className="flex items-center gap-1.5 text-sm font-medium text-status-success"><CheckCircle2 className="w-4 h-4"/> Tests Passed</span>
     if (s === 'needs review') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-warning"><AlertCircle className="w-4 h-4"/> Needs Review</span>
     if (s === 'rejected' || s === 'unresolved') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-error"><div className="w-1.5 h-1.5 rounded-full bg-[#EF4444]"></div> {status}</span>
@@ -218,7 +224,7 @@ export default function FindingsPanel({ state }) {
           </>}
           <div className="w-px h-8 bg-border"></div>
           <div className="flex flex-col">
-            <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">Resolved</span>
+            <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">{Array.isArray(state.scan_cleared_issue_ids) ? 'Scan Cleared' : 'Resolved'}</span>
             <span className="font-medium text-status-success">{counts.resolved}</span>
           </div>
           {counts.tested > 0 && <>
@@ -264,6 +270,7 @@ export default function FindingsPanel({ state }) {
               <option value="identified">Identified</option>
               <option value="confirmed">Confirmed</option>
               <option value="fixed">Fixed</option>
+              <option value="scan cleared">Scan Cleared</option>
               <option value="tests passed">Tests Passed</option>
               <option value="needs review">Needs Review</option>
               <option value="unresolved">Unresolved</option>

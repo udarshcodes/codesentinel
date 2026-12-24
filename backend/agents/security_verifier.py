@@ -2,6 +2,7 @@ from models.pipeline_state import PipelineState
 from agents.static_analysis import agent_static_analysis
 import os
 from tools.pipeline_outcome import requires_manual_review, invalidated_security_evidence
+from tools.finding_verification import scan_cleared_issues
 
 
 def _manual_security_diagnostics(state, residuals):
@@ -65,10 +66,10 @@ async def agent_security_verifier(state: PipelineState):
     if not modified_files:
         manual = _manual_security_diagnostics(state, [])
         return {"security_verification_pending": False, "security_verified": not manual, "security_retry_context": manual, "security_retryable": False,
-                "security_retry_issue_ids": [], "security_infrastructure_error": False}
+                "security_retry_issue_ids": [], "scan_cleared_issue_ids": [], "security_infrastructure_error": False}
 
     # Re-run full static analysis to get all findings
-    new_analysis_state = dict(state)
+    new_analysis_state = {**state, "_collect_scan_coverage": True}
     # The initial graph represents the baseline, not the repaired workspace.
     from tools.knowledge_graph import build_knowledge_graph
     if repo_local_path and os.path.isdir(repo_local_path):
@@ -88,12 +89,16 @@ async def agent_security_verifier(state: PipelineState):
     if infrastructure_error and not still_vulnerable:
         still_vulnerable.append({"kind": "scanner_failure", "issue": "Security scan coverage incomplete; inspect scanner diagnostics."})
 
+    clean_dependencies = []
     dependency_names = {"package.json", "package-lock.json", "requirements.txt", "pyproject.toml", "pom.xml", "go.mod", "Cargo.toml"}
     if any(os.path.basename(path) in dependency_names for path in modified_files) or any(
             f.get("cve") not in (None, "", "N/A") for f in state.get("dependency_findings", [])):
         try:
             from agents.dependency_analyzer import agent_dependency_analyzer
             dependency_scan = await agent_dependency_analyzer(new_analysis_state)
+            if dependency_scan.get("osv_failed"):
+                raise RuntimeError("Dependency audit returned incomplete coverage.")
+            clean_dependencies = dependency_scan.get("clean_dependency_pins", [])
             still_vulnerable.extend(f for f in dependency_scan.get("dependency_findings", [])
                                     if f.get("cve") not in (None, "", "N/A"))
         except Exception as error:
@@ -127,6 +132,9 @@ async def agent_security_verifier(state: PipelineState):
             still_vulnerable.append(finding)
 
     still_vulnerable.extend(_manual_security_diagnostics(state, still_vulnerable))
+    cleared_ids = [] if infrastructure_error else scan_cleared_issues(
+        state, new_findings + still_vulnerable,
+        new_analysis_result.get("scan_file_coverage", {}), clean_dependencies)
     if still_vulnerable or infrastructure_error:
         # Retry only an eligible, concrete issue (same rule and path, or
         # same package). Unplanned or ambiguous residuals remain for review.
@@ -168,6 +176,7 @@ async def agent_security_verifier(state: PipelineState):
         return {
             "security_verification_pending": False,
             "security_verified": False,
+            "scan_cleared_issue_ids": cleared_ids,
             "security_retryable": bool(retry_ids),
             "security_retry_issue_ids": retry_ids,
             "security_retry_context": still_vulnerable,
@@ -175,5 +184,5 @@ async def agent_security_verifier(state: PipelineState):
             "security_infrastructure_error": infrastructure_error,
         }
 
-    return {"security_verification_pending": False, "security_verified": True, "security_retry_context": [], "security_retryable": False,
+    return {"security_verification_pending": False, "security_verified": True, "scan_cleared_issue_ids": cleared_ids, "security_retry_context": [], "security_retryable": False,
                 "security_retry_issue_ids": [], "security_infrastructure_error": False}
