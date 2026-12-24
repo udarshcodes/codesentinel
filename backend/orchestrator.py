@@ -49,6 +49,13 @@ class OrchestratorAgent:
             print("[Orchestrator] Validation infrastructure is unavailable; do not ask the LLM to repair application code.")
             return "pr_author"
 
+        if (latest.get("workspace_validated") is True
+                and not latest.get("build_failed") and not latest.get("suite_failed")
+                and any(p.get("applied") and not p.get("excluded_from_validation") for p in patches)
+                and (latest.get("unresolvable") or retry_count >= 3 or latest.get("retryable_failures") is False)):
+            print("[Orchestrator] Applied workspace passed; incomplete repairs remain. Running security verification before draft review.")
+            return "security_verifier"
+
         if latest.get("retryable_failures") is False:
             print("[Orchestrator] Failed tests have no attributable repair target; finishing for manual review.")
             return "pr_author"
@@ -97,6 +104,9 @@ class OrchestratorAgent:
 
         if state.get("security_infrastructure_error"):
             print("[Orchestrator] Security scan coverage incomplete; finish with review rather than retry application-code generation.")
+            return "pr_author"
+
+        if state.get("security_retryable") is False:
             return "pr_author"
 
         if security_retry_count >= 3:

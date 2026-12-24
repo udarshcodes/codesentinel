@@ -493,9 +493,10 @@ async def agent_dependency_analyzer(state: PipelineState):
             }
         )
 
-    cycles = state.get("dependency_graph", {}).get("cycles", []) or state.get(
+    graph = state.get("dependency_graph", {})
+    cycles = graph.get("eager_cycles", graph.get("cycles", state.get(
         "knowledge_graph", {}
-    ).get("dependency_graph_summary", {}).get("cycles", [])
+    ).get("dependency_graph_summary", {}).get("cycles", [])))
     for cycle in cycles:
         cycle_str = " -> ".join(cycle)
         findings.append(

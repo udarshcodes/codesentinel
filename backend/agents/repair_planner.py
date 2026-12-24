@@ -102,8 +102,16 @@ Return ONLY valid JSON array:
             repair_plan.append({"issue_id": issue["id"], "issue_summary": issue.get("description", "Vulnerable dependency"),
                                 "proposed_action": f"Update {finding['package']} to verified compatible release {finding['recommended_version']}; synchronize lockfiles and validate.",
                                 "risk_level": "low-risk", "reasoning": "Registry and OSV evidence establish a candidate, not a compatibility guarantee."})
+    from agents.bug_investigator import _finding_identity
     for issue in investigated_issues:
         finding = issue.get("original_finding", {})
+        identity = _finding_identity(finding)
+        if ("id" in issue and str(issue["id"]) not in planned and identity
+                and identity[0] in {"dynamic-eval", "shell-execution"}):
+            repair_plan.append({"issue_id": issue["id"], "issue_summary": issue.get("description", "Unsafe execution"),
+                                "proposed_action": "Replace unsafe dynamic execution with a constrained implementation using the existing API and tests.",
+                                "risk_level": "low-risk", "reasoning": "Corroborated scanner execution-sink evidence requires repair or review."})
+            planned.add(str(issue["id"]))
         if "id" in issue and str(issue["id"]) not in planned and (finding.get("tool") in BASELINE_TOOLS or finding.get("test_evidence")):
             repair_plan.append({"issue_id": issue["id"], "issue_summary": issue.get("description", "Existing test failure"),
                                 "proposed_action": "Repair the identified implementation symbol to satisfy its existing test contract without modifying tests.",

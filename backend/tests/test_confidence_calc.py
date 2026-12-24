@@ -40,6 +40,11 @@ class TestConfidenceCalc(unittest.TestCase):
         syntax_only = {"validation_results": [{"passed": True, "tests_executed": False}]}
         self.assertEqual(calculate_pipeline_confidence(syntax_only), 0)
 
+    def test_validated_workspace_keeps_test_points_when_repairs_incomplete(self):
+        state = {"validation_results": [{"passed": False, "workspace_validated": True, "tests_executed": True}],
+                 "patches": [{"applied": True}, {"applied": False}], "security_verified": False}
+        self.assertEqual(calculate_pipeline_confidence(state), 50.0)
+
 
 if __name__ == "__main__":
     unittest.main()

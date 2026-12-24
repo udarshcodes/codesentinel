@@ -118,3 +118,48 @@ async def test_import_notice_does_not_suppress_call_level_security_findings(tmp_
             "patches": [{"file": "app.py", "applied": True}]
         })
     assert result["security_verified"] is verified
+
+
+@pytest.mark.asyncio
+async def test_partial_validation_rescans_untouched_security_findings(tmp_path):
+    from agents.security_verifier import agent_security_verifier
+    from orchestrator import OrchestratorAgent
+    finding = {"file": "unmodified.py", "category": "security", "tool": "bandit", "rule": "B602", "issue": "Unsafe shell execution"}
+    with patch("agents.security_verifier.agent_static_analysis", new=AsyncMock(return_value={"static_findings": [finding]})) as scan:
+        result = await agent_security_verifier({"repo_local_path": str(tmp_path), "patches": [{"file": "app.py", "applied": True}],
+            "validation_results": [{"passed": False, "workspace_validated": True}]})
+    scan.assert_awaited_once()
+    assert not result["security_verified"]
+    assert finding in result["security_retry_context"]
+    assert OrchestratorAgent.route_after_security(result) == "pr_author"
+
+
+@pytest.mark.asyncio
+async def test_real_execution_sink_cannot_be_dismissed_as_unused_demo(tmp_path):
+    from agents.bug_investigator import agent_bug_investigator
+    (tmp_path / "app.py").write_text("import subprocess\ndef label(value):\n    return subprocess.run(value, shell=True)\n")
+    f = {"file": "app.py", "line": 3, "tool": "bandit", "rule": "B602", "category": "security", "severity": "HIGH", "issue": "Unsafe shell execution"}
+    with patch("agents.bug_investigator.GROQ_API_KEYS", ["test"]), patch("agents.bug_investigator.invoke_llm", new=AsyncMock(return_value={"decision": "dismiss", "reason": "unused demo"})) as llm:
+        result = await agent_bug_investigator({"repo_local_path": str(tmp_path), "static_findings": [f]})
+    llm.assert_not_called()
+    assert not result["dismissed_findings"]
+    assert result["investigated_issues"][0]["category"] == "security"
+
+
+@pytest.mark.asyncio
+async def test_clippy_summary_is_not_a_source_finding(tmp_path):
+    import json
+    (tmp_path / "Cargo.toml").write_text('[package]\nname="example"\n')
+    (tmp_path / "lib.rs").write_text("fn unused() {}\n")
+    outputs = [
+        {"reason": "compiler-message", "message": {"level": "warning", "message": "1 warning emitted", "spans": []}},
+        {"reason": "compiler-message", "message": {"level": "warning", "message": "function unused", "code": {"code": "dead_code"},
+          "spans": [{"is_primary": True, "file_name": "lib.rs", "line_start": 1}]}},
+    ]
+    def report(cmd, **kwargs):
+        output = "\n".join(json.dumps(v) for v in outputs) if cmd[:2] == ["cargo", "clippy"] else '{"results":[]}'
+        return {"status": "SUCCESS", "returncode": 0, "stdout": output, "stderr": ""}
+    with patch("agents.static_analysis.run_sandboxed_subprocess", side_effect=report):
+        result = await agent_static_analysis({"repo_local_path": str(tmp_path)})
+    clippy = [f for f in result["static_findings"] if f["tool"] == "cargo_clippy"]
+    assert len(clippy) == 1 and clippy[0]["file"] == "lib.rs" and clippy[0]["rule"] == "dead_code"

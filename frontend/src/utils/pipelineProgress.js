@@ -119,6 +119,7 @@ export function getAgentStatus(agentKey, state, flags) {
     if (agentKey === 'validator') {
       if (state.validation_results?.at(-1)?.infrastructure_error) return { displayStatus: 'Environment Unavailable', statusType: 'warning' };
       if (state.validation_results?.at(-1)?.passed === true && state.validation_results.at(-1).tests_executed === false) return { displayStatus: 'Syntax Only', statusType: 'warning' };
+      if (state.validation_results?.at(-1)?.workspace_validated === true && state.validation_results.at(-1).passed !== true && state.validation_results.at(-1).tests_executed === true) return { displayStatus: 'Applied Changes Passed; Review Required', statusType: 'warning' };
       const allPassed = state.validation_results?.length > 0 && state.validation_results.at(-1).passed === true;
       if (state.validation_results?.length > 0 && !allPassed) {
         return { displayStatus: 'Review Required', statusType: 'warning' };

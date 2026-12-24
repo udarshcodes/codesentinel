@@ -170,7 +170,7 @@ async def test_cycle_anchor_uses_real_modules_and_generator_has_peer_context(tmp
     from agents.bug_investigator import agent_bug_investigator
     from agents.code_generator import agent_code_generator
     (tmp_path / "sample").mkdir()
-    (tmp_path / "sample/a.py").write_text("import sample.b as b\n\ndef run():\n    return b.value()\n")
+    (tmp_path / "sample/a.py").write_text("import sample.b as b\n\nVALUE = b.value()\n\ndef run():\n    return VALUE\n")
     (tmp_path / "sample/b.py").write_text("import sample.a as a\n\ndef value():\n    return 1\n")
     finding = {"file": "tests/test_app.py", "rule": "R0401", "issue": "Cyclic import (sample.a -> sample.b)", "severity": "HIGH"}
     result = await agent_bug_investigator({"repo_local_path": str(tmp_path), "static_findings": [finding]})

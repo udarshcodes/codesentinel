@@ -150,6 +150,11 @@ describe('verification evidence', () => {
   it('uses the final validation rather than rejected historical attempts', () => {
     expect(getAgentStatus('validator', { validation_results: [{ passed: false }, { passed: true }] }, done).displayStatus).toBe('Verified');
   });
+  it('shows passed applied changes without certifying incomplete repairs', () => {
+    const status = getAgentStatus('validator', { validation_results: [{ passed: false, workspace_validated: true, tests_executed: true }] }, done);
+    expect(status.statusType).toBe('warning');
+    expect(status.displayStatus).toContain('Applied Changes Passed');
+  });
   it('requires security evidence and reports an unverified PR as draft', () => {
     expect(getAgentStatus('security_verifier', { security_verified: false }, done).displayStatus).toBe('Review Required');
     expect(getAgentStatus('pr_author', { pr_url: 'https://github.com/a/b/pull/1', status: 'COMPLETED' }, done).displayStatus).toBe('Draft Created');

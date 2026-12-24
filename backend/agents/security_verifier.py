@@ -6,9 +6,11 @@ import os
 async def agent_security_verifier(state: PipelineState):
     validation_results = state.get("validation_results", [])
     # We use a separate security_retry_count so we don't share retry limits with validation
-    existing_retries = state.get("security_retry_count", state.get("retry_count", 0))
+    existing_retries = state.get("security_retry_count", 0)
     
-    if not validation_results or not validation_results[-1].get("passed"):
+    latest = validation_results[-1] if validation_results else {}
+    if (not (latest.get("passed") or latest.get("workspace_validated") is True)
+            or latest.get("build_failed") or latest.get("suite_failed") or latest.get("infrastructure_error")):
         # Validation failed — pass through so orchestrator can track retries
         return {
             "security_verified": False,
@@ -21,14 +23,19 @@ async def agent_security_verifier(state: PipelineState):
     modified_files = {
         os.path.normpath(os.path.join(repo_local_path, p["file"]))
         for p in patches
-        if p.get("file") and p.get("applied", True)
+        if p.get("file") and p.get("applied", True) and not p.get("excluded_from_validation")
     }
 
     if not modified_files:
-        return {"security_verified": True, "security_retry_context": [], "security_infrastructure_error": False}
+        return {"security_verified": True, "security_retry_context": [], "security_retryable": False,
+                "security_retry_issue_ids": [], "security_infrastructure_error": False}
 
     # Re-run full static analysis to get all findings
     new_analysis_state = dict(state)
+    # The initial graph represents the baseline, not the repaired workspace.
+    from tools.knowledge_graph import build_knowledge_graph
+    if repo_local_path and os.path.isdir(repo_local_path):
+        new_analysis_state["dependency_graph"] = build_knowledge_graph(repo_local_path).to_dict()
     new_analysis_result = await agent_static_analysis(new_analysis_state)
     new_findings = new_analysis_result.get("static_findings", [])
     
@@ -40,10 +47,11 @@ async def agent_security_verifier(state: PipelineState):
         still_vulnerable.append({"kind": "scanner_failure", "issue": "Security scan coverage incomplete; inspect scanner diagnostics."})
 
     dependency_names = {"package.json", "package-lock.json", "requirements.txt", "pyproject.toml", "pom.xml", "go.mod", "Cargo.toml"}
-    if any(os.path.basename(path) in dependency_names for path in modified_files):
+    if any(os.path.basename(path) in dependency_names for path in modified_files) or any(
+            f.get("cve") not in (None, "", "N/A") for f in state.get("dependency_findings", [])):
         try:
             from agents.dependency_analyzer import agent_dependency_analyzer
-            dependency_scan = await agent_dependency_analyzer(dict(state))
+            dependency_scan = await agent_dependency_analyzer(new_analysis_state)
             still_vulnerable.extend(f for f in dependency_scan.get("dependency_findings", [])
                                     if f.get("cve") not in (None, "", "N/A"))
         except Exception as error:
@@ -56,28 +64,58 @@ async def agent_security_verifier(state: PipelineState):
         # B603, etc.) must still pass the post-repair gate.
         if finding.get("tool") == "bandit" and finding.get("rule") == "B404" and str(finding.get("severity", "")).upper() == "LOW":
             continue
+        if (finding.get("tool") == "symlink_checker" and finding.get("remediation_mode") == "manual_review"
+                and str(finding.get("severity", "")).upper() == "LOW"):
+            continue  # lexical non-escaping symlink remains a displayed coverage advisory
         # A surviving style/maintainability notice is not a security regression.
         # Unknown categories still fail closed; scanner failures are handled above.
+        if finding.get("tool") == "circular_dep_checker":
+            still_vulnerable.append(finding)
+            continue
         if str(finding.get("category", "")).lower() in {"quality", "code quality"}:
             continue
         f_path = finding.get("file", "")
         abs_path = os.path.normpath(os.path.join(repo_local_path, f_path))
 
-        # Only verify if the vulnerability is in a file we actually modified
-        if abs_path in modified_files:
-            # Rule 1: The original vulnerabilities remain in the modified files.
-            # Rule 2: NEW vulnerabilities were introduced in the modified files.
-            # Both cases mean the code is still vulnerable / worse.
-            
-            # We add all findings in modified files to the retry context
+        # Review security findings throughout the repository; other categories
+        # are evaluated against the modified files.
+        if (abs_path in modified_files or str(finding.get("category", "")).lower() == "security"):
+            # A skipped or dismissed security finding in an unchanged file is
+            # still residual evidence. Do not allow an unrelated fix to hide it.
             still_vulnerable.append(finding)
 
     if still_vulnerable or infrastructure_error:
+        # Retry only an eligible, concrete issue (same rule and path, or
+        # same package). Unplanned or ambiguous residuals remain for review.
+        from agents.bug_investigator import _finding_identity
+        eligible = {p.get("issue_id") for p in state.get("repair_plan", [])
+                    if p.get("status") != "rejected" and
+                    (p.get("risk_level") != "high-risk" or p.get("status") == "approved")}
+        retry_ids = []
+        for issue in state.get("investigated_issues", []):
+            original = issue.get("original_finding", {})
+            if issue.get("id") not in eligible or issue.get("id") in state.get("unresolvable_fixes", []):
+                continue
+            for residual in still_vulnerable:
+                same_path = original.get("file") == residual.get("file") and bool(original.get("file"))
+                same_rule = original.get("rule") and original.get("rule") == residual.get("rule")
+                same_package = original.get("package") and original.get("package") == residual.get("package")
+                original_identity = _finding_identity(original)
+                residual_identity = _finding_identity(residual)
+                same_family = (original_identity and residual_identity and original_identity[0] == residual_identity[0]
+                               and original_identity[0] in {"dynamic-eval", "shell-execution"})
+                same_cycle = original_identity and original_identity == residual_identity and original_identity[0] == "circular-import"
+                if (same_path and (same_rule or same_family or original.get("issue") == residual.get("issue"))) or same_package or same_cycle:
+                    retry_ids.append(issue["id"])
+                    break
         return {
             "security_verified": False,
+            "security_retryable": bool(retry_ids),
+            "security_retry_issue_ids": retry_ids,
             "security_retry_context": still_vulnerable,
             "security_retry_count": existing_retries + 1,
             "security_infrastructure_error": infrastructure_error,
         }
 
-    return {"security_verified": True, "security_retry_context": [], "security_infrastructure_error": False}
+    return {"security_verified": True, "security_retry_context": [], "security_retryable": False,
+                "security_retry_issue_ids": [], "security_infrastructure_error": False}

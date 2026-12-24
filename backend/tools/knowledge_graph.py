@@ -60,7 +60,7 @@ class KnowledgeGraph:
 
         return _build(file_path, depth)
 
-    def find_cycles(self) -> list[list[str]]:
+    def find_cycles(self, eager_only=False) -> list[list[str]]:
         """Detect all circular dependency cycles using DFS."""
         WHITE, GRAY, BLACK = 0, 1, 2
         color = {n: WHITE for n in self.nodes}
@@ -70,7 +70,9 @@ class KnowledgeGraph:
         def dfs(u, path):
             color[u] = GRAY
             path.append(u)
-            for edge in self._adj.get(u, []):
+            for edge in sorted(self._adj.get(u, []), key=lambda e: e["target"]):
+                if eager_only and edge["relationship"] == "deferred_import":
+                    continue
                 v = edge["target"]
                 if v not in color:
                     continue
@@ -85,7 +87,7 @@ class KnowledgeGraph:
             path.pop()
             color[u] = BLACK
 
-        for node in self.nodes:
+        for node in sorted(self.nodes):
             if color[node] == WHITE:
                 dfs(node, [])
 
@@ -141,23 +143,40 @@ class KnowledgeGraph:
             "edge_count": len(self.edges),
             "service_boundaries": self.service_boundaries,
             "cycles": self.find_cycles(),
+            "eager_cycles": self.find_cycles(eager_only=True),
         }
 
 
 # Import parsers (per language)
 
 
-def _parse_python_imports(file_path: str, content: str) -> list[str]:
+def _parse_python_imports(file_path: str, content: str, eager_only=False) -> list[str]:
     """Extract import targets from a Python file using AST."""
     imports = []
     try:
         tree = ast.parse(content, filename=file_path)
-        for node in ast.walk(tree):
+        def visit(node):
+            yield node
+            if eager_only and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                return
+            for child in ast.iter_child_nodes(node):
+                yield from visit(child)
+
+        for node in visit(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(alias.name)
             elif isinstance(node, ast.ImportFrom):
-                if node.module:
+                if node.level:
+                    package = file_path.replace("\\", "/").split("/")[:-1]
+                    package = package[:len(package) - node.level + 1] if node.level <= len(package) else []
+                    if package:
+                        base = ".".join(package + ([node.module] if node.module else []))
+                        if node.module:
+                            imports.append(base)
+                        else:
+                            imports.extend(base + "." + alias.name for alias in node.names if alias.name != "*")
+                elif node.module:
                     imports.append(node.module)
     except SyntaxError as sync_err:
         print(f"[KnowledgeGraph] Syntax error extracting imports: {sync_err}")
@@ -394,6 +413,7 @@ def build_knowledge_graph(repo_root: str) -> KnowledgeGraph:
 
         if ext == ".py":
             raw_imports = _parse_python_imports(rel_path, content)
+            eager_imports = set(_parse_python_imports(rel_path, content, eager_only=True))
         elif ext in (".js", ".jsx", ".ts", ".tsx"):
             raw_imports = _parse_js_ts_imports(content)
         elif ext == ".go":
@@ -412,7 +432,8 @@ def build_knowledge_graph(repo_root: str) -> KnowledgeGraph:
         for imp in raw_imports:
             resolved = _resolve_import(imp, rel_path, repo_root, all_files, ext)
             if resolved and resolved != rel_path:
-                graph.add_edge(rel_path, resolved, "imports")
+                relation = "deferred_import" if ext == ".py" and imp not in eager_imports else "imports"
+                graph.add_edge(rel_path, resolved, relation)
 
     # Identify service boundaries
     graph.identify_service_boundaries()

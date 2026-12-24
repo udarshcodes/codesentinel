@@ -327,10 +327,17 @@ async def agent_static_analysis(state: PipelineState):
                         if msg.get("reason") == "compiler-message":
                             cm = msg.get("message", {})
                             spans = cm.get("spans", [])
-                            primary = next(
-                                (s for s in spans if s.get("is_primary")),
-                                spans[0] if spans else {},
-                            )
+                            primary = next((s for s in spans if s.get("is_primary") and s.get("file_name")), None)
+                            if cm.get("level") not in {"warning", "error"}:
+                                continue
+                            if not primary:
+                                # Cargo emits aggregate "N warnings emitted" messages
+                                # without source spans. Unlocated compiler errors
+                                # are coverage failures, not invented file findings.
+                                if cm.get("level") == "error":
+                                    scanners_failed = True
+                                    record_failure("Cargo clippy", cm.get("message", "Unlocated compiler error"))
+                                continue
                             rel_file = os.path.relpath(
                                 os.path.join(cdir, primary.get("file_name", "")),
                                 repo_local_path,
@@ -340,6 +347,7 @@ async def agent_static_analysis(state: PipelineState):
                                     "file": rel_file,
                                     "issue": cm.get("message", "Clippy warning"),
                                     "tool": "cargo_clippy",
+                                    "rule": (cm.get("code") or {}).get("code"),
                                     "severity": (
                                         "MEDIUM"
                                         if cm.get("level") == "warning"
@@ -590,7 +598,7 @@ async def agent_static_analysis(state: PipelineState):
     # 11. Circular Dependency Detection (from repo_mapper's knowledge graph — avoids redundant rebuild)
     try:
         dep_graph = state.get("dependency_graph", {})
-        cycles = dep_graph.get("cycles", [])
+        cycles = dep_graph.get("eager_cycles", dep_graph.get("cycles", []))
         for cycle in cycles:
             cycle_str = " → ".join(cycle)
             findings.append(
@@ -603,6 +611,13 @@ async def agent_static_analysis(state: PipelineState):
                     "category": "quality",
                 }
             )
+        eager_sets = {frozenset(cycle) for cycle in cycles}
+        for cycle in dep_graph.get("cycles", []):
+            if frozenset(cycle) not in eager_sets:
+                findings.append({"file": cycle[0], "line": 1, "tool": "deferred_cycle_checker",
+                                 "issue": "Deferred dependency cycle: " + " → ".join(cycle) +
+                                          ". No direct eager-import cycle found; dynamic initialization and architectural coupling still require review.",
+                                 "category": "quality", "severity": "LOW", "remediation_mode": "manual_review"})
     except Exception as e:
         scanners_failed = True
         print(f"[StaticAnalysis] Circular dependency check failed: {e}")
