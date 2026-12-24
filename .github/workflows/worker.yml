@@ -28,7 +28,7 @@ jobs:
   analyze:
     runs-on: ubuntu-latest
     env:
-      SANDBOX_IMAGE: ghcr.io/udarshcodes/codesentinel-sandbox@sha256:144c81559354b8e094c32fb87ef7babe87c2e8f7293a2861ecc04947bb2c4e32
+      SANDBOX_IMAGE: ghcr.io/udarshcodes/codesentinel-sandbox@sha256:408a380f1a29743f7b7062ffdb6f4f17e5a3dfcc26d9377720657fb26e47bf92
     steps:
       - name: Checkout CodeSentinel Code
         uses: actions/checkout@v4
