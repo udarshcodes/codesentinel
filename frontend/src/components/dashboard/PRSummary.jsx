@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import ConfidenceScore from './ConfidenceScore'
+import { hasManualSecurityReview, requiresManualReview } from '../../utils/findingStatus'
 import { isNoRepairOutcome } from '../../utils/pipelineProgress'
 import { credentialStore } from '../../services/credentialStore'
 import { CheckCircle2, XCircle, GitPullRequest, AlertTriangle, ShieldCheck, Beaker, RefreshCw } from 'lucide-react'
@@ -35,8 +36,11 @@ export default function PRSummary({ state }) {
   const validationRan = validationResults.length > 0;
   const allTestsPassed = validationRan && validationResults.at(-1).passed === true && validationResults.at(-1).tests_executed !== false;
   
-  const securityVerified = state.security_verified === true;
-  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0 || unplanned.length > 0;
+  const manualBlockers = (state.investigated_issues || []).filter(requiresManualReview);
+  const advisories = (state.investigated_issues || []).filter(issue => issue.remediation_mode === 'manual_review' && !requiresManualReview(issue));
+  const manualSecurity = hasManualSecurityReview(state);
+  const securityVerified = state.security_verified === true && !manualSecurity;
+  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0 || unplanned.length > 0 || manualBlockers.length > 0;
   const noAutomaticChanges = isNoRepairOutcome(state);
   const noPublishableChanges = !pr_url && /^No valid code changes/i.test(pr_error || '');
   const publicationNotNeeded = noAutomaticChanges || noPublishableChanges;
@@ -80,7 +84,7 @@ export default function PRSummary({ state }) {
 
   const validationStatus = validationResults.at(-1)?.infrastructure_error ? "Environment Unavailable" : validationRan ? (allTestsPassed ? "Verified" : validationResults.at(-1)?.workspace_validated && validationResults.at(-1)?.tests_executed ? "Applied changes passed; repairs incomplete" : "Review Required") : "Not Run";
   const securityRan = securityVerified || state.completed_nodes?.includes("security_verifier") || state.last_completed_node === "security_verifier" || (state.security_retry_count || 0) > 0;
-  const securityStatus = securityVerified ? "Verified" : state.security_infrastructure_error ? "Coverage Incomplete" : securityRan ? "Review Required" : "Not Run";
+  const securityStatus = securityVerified ? "Verified" : state.security_infrastructure_error ? "Coverage Incomplete" : state.security_verified === true && manualSecurity ? "Scan passed; manual review required" : securityRan ? "Review Required" : "Not Run";
 
   const handleRetryPR = async () => {
     setIsRetrying(true);
@@ -156,7 +160,11 @@ export default function PRSummary({ state }) {
             <div className="text-muted-foreground">Automatic Repair Plan:</div>
             <div className="font-medium text-foreground">{state.repair_plan?.length || 0}</div>
             <div className="text-muted-foreground">Advisory Findings:</div>
-            <div className="font-medium text-foreground">{state.investigated_issues?.filter(issue => issue.remediation_mode === 'manual_review').length || 0}</div>
+            <div className="font-medium text-foreground">{advisories.length}</div>
+            {manualBlockers.length > 0 && <>
+              <div className="text-muted-foreground">Blocking Manual Reviews:</div>
+              <div className="font-medium text-status-warning">{manualBlockers.length}</div>
+            </>}
             
             <div className="text-muted-foreground">Patch Attempts:</div>
             <div className="font-medium text-foreground">{patchesGenerated}</div>
@@ -243,7 +251,7 @@ export default function PRSummary({ state }) {
           <ul className="mt-3 space-y-3">
             {state.security_retry_context.map((item, index) => (
               <li key={index} className="text-sm border-t border-border pt-3 break-words">
-                <p className="font-medium text-status-warning">{item.kind === 'scanner_failure' ? 'Coverage incomplete' : 'Residual finding'}</p>
+                <p className="font-medium text-status-warning">{item.kind === 'scanner_failure' ? 'Coverage incomplete' : item.kind === 'manual_review' ? 'Manual review required' : 'Residual finding'}</p>
                 <p className="text-muted-foreground text-xs">{[item.tool, item.file && `${item.file}${item.line ? ':' + item.line : ''}`].filter(Boolean).join(' · ')}</p>
                 <p className="mt-1 whitespace-pre-wrap">{item.issue || 'Verification requires review'}</p>
               </li>

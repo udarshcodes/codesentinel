@@ -128,3 +128,58 @@ async def test_bandit_password_report_redacts_value_and_keeps_distinct_same_line
         result = await agent_static_analysis({"repo_local_path": str(tmp_path)})
     assert {f["rule"] for f in result["static_findings"] if f["tool"] == "bandit"} == {"B105", "B106"}
     assert "fixture-value-that-must-not-appear" not in json.dumps(result["static_findings"])
+
+
+@pytest.mark.asyncio
+async def test_manual_security_review_cannot_be_cleared_by_clean_rescan(tmp_path):
+    from agents.security_verifier import agent_security_verifier
+    (tmp_path / "app.py").write_text("def value():\n    return 1\n")
+    state = {
+        "repo_local_path": str(tmp_path),
+        "validation_results": [{"passed": True}],
+        "patches": [{"file": "app.py", "patch_id": 1, "applied": True}],
+        "repair_plan": [{"issue_id": 1}],
+        "investigated_issues": [{"id": 2, "category": "security", "severity": "HIGH",
+                                 "remediation_mode": "manual_review", "review_required": True,
+                                 "description": "Credential digest requires review",
+                                 "original_finding": {"file": "app.py", "line": 2, "symbol": "value", "rule": "B324"}}],
+    }
+    with patch("agents.security_verifier.agent_static_analysis", new=AsyncMock(return_value={"static_findings": []})):
+        result = await agent_security_verifier(state)
+    assert not result["security_verified"]
+    assert not result["security_retryable"]
+    assert result["security_retry_context"][0]["kind"] == "manual_review"
+
+
+def test_pr_description_prioritizes_manual_blockers_over_advisories():
+    from agents.pr_author import describe_manual_findings
+    issues = [{"severity": "LOW", "remediation_mode": "manual_review", "description": f"Advisory {i}"}
+              for i in range(30)]
+    issues += [{"severity": "HIGH", "remediation_mode": "manual_review", "description": "Credential needs review",
+                "original_finding": {"file": "settings.py", "line": 27}}]
+    report = describe_manual_findings({"investigated_issues": issues})
+    assert "Blocking findings requiring manual review (1)" in report
+    assert "Credential needs review (settings.py:27)" in report
+    assert report.index("Credential needs review") < report.index("Advisory 0")
+    assert "10 additional findings" in report
+
+
+@pytest.mark.asyncio
+async def test_code_generator_rejects_unapproved_credential_change(tmp_path):
+    from agents.code_generator import agent_code_generator
+    source = "def calc(value):\n    return eval(value)\n\ndef credentials():\n    password = 'synthetic-password'\n    return password\n"
+    (tmp_path / "app.py").write_text(source)
+    state = {"repo_local_path": str(tmp_path),
+             "repair_plan": [{"issue_id": 1, "risk_level": "low-risk"}],
+             "investigated_issues": [
+                 {"id": 1, "affected_files": ["app.py"], "original_finding": {"symbol": "calc"}},
+                 {"id": 2, "category": "security", "severity": "HIGH", "remediation_mode": "manual_review",
+                  "affected_files": ["app.py"], "original_finding": {"file": "app.py", "symbol": "credentials"}}]}
+    proposal = ("<<<SEARCH>>>\nreturn eval(value)\n<<<REPLACE>>>\nreturn int(value)\n"
+                "<<<SEARCH>>>\npassword = 'synthetic-password'\n<<<REPLACE>>>\npassword = None")
+    with patch("agents.code_generator.GROQ_API_KEYS", ["test"]), patch(
+            "agents.code_generator.invoke_llm", new=AsyncMock(return_value=proposal)):
+        result = await agent_code_generator(state)
+    assert not result["patches"][0]["applied"]
+    assert "protected symbol credentials" in result["patches"][0]["error"]
+    assert (tmp_path / "app.py").read_text() == source

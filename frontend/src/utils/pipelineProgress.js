@@ -1,3 +1,4 @@
+import { hasManualSecurityReview } from './findingStatus'
 export const AGENT_ORDER = [
   'repo_mapper',
   'dependency_analyzer',
@@ -129,6 +130,9 @@ export function getAgentStatus(agentKey, state, flags) {
       }
     }
     if (agentKey === 'security_verifier') {
+      if (state.security_verified === true && hasManualSecurityReview(state)) {
+        return { displayStatus: 'Scan passed; manual review required', statusType: 'warning' };
+      }
       return state.security_verified === true
         ? { displayStatus: 'Verified', statusType: 'success' }
         : { displayStatus: 'Review Required', statusType: 'warning' };

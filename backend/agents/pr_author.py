@@ -4,7 +4,8 @@ from config import GROQ_API_KEYS
 from tools.llm_router import invoke_llm
 from tools.confidence_calc import calculate_pipeline_confidence
 from tools.subprocess_runner import run_isolated_subprocess
-from tools.pipeline_outcome import has_unresolved_advisories
+from tools.pipeline_outcome import has_unresolved_advisories, requires_manual_review
+from tools.repair_scope import apply_scoped_patch
 
 
 async def agent_pr_author(state: PipelineState):
@@ -124,7 +125,7 @@ async def agent_pr_author(state: PipelineState):
                             "confidence_score": _calculate_confidence(state, security_verified),
                             "pr_error": pr_error,
                         }
-                    res = apply_patch(patch_content, trusted_workspace, patch["file"])
+                    res = apply_scoped_patch(apply_patch, state, patch_content, trusted_workspace, patch["file"], patch.get("patch_id"))
                     if not res.get("success"):
                         pr_error = f"Patch re-application failed on trusted workspace: {res.get('stderr')}"
                         shutil.rmtree(trusted_workspace, ignore_errors=True)
@@ -179,12 +180,7 @@ async def agent_pr_author(state: PipelineState):
                 desc += "\n\n#### " + str(suite.get("name", "Suite"))[:120] + "\n```text\n" + str(suite.get("logs", ""))[-6000:].replace("```", "~~~") + "\n```"
             if state.get("scanner_notes"):
                 desc += "\n\n### Scan coverage\n" + "\n".join(f"- {note}" for note in state["scanner_notes"])
-            manual = [issue for issue in state.get("investigated_issues", []) if issue.get("remediation_mode") == "manual_review"]
-            if manual:
-                desc += "\n\n### Findings requiring manual review\n"
-                for issue in manual[:20]:
-                    desc += "- " + str(issue.get("description", issue.get("id", "Finding")))[:400].replace("\n", " ")
-                    desc += ": " + str(issue.get("remediation_reason", "No verified compatible automatic repair available."))[:250].replace("\n", " ") + "\n"
+            desc += describe_manual_findings(state)
 
             if needs_review:
                 title = f"[NEEDS REVIEW] {title}"
@@ -222,7 +218,7 @@ async def agent_pr_author(state: PipelineState):
                 unresolved = state.get("security_retry_context", [])
                 desc += "\n\n### ⚠️ Security Verification Diagnostics\nThe following residual findings or coverage gaps require review:\n"
                 for u in unresolved:
-                    label = "Coverage incomplete" if u.get("kind") == "scanner_failure" else u.get("severity", "Risk")
+                    label = {"scanner_failure": "Coverage incomplete", "manual_review": "Manual review required"}.get(u.get("kind"), u.get("severity", "Risk"))
                     location = f" ({u['file']}:{u.get('line', '?')})" if u.get("file") else ""
                     desc += f"- **{label}**{location}: {u.get('issue', str(u))}\n"
 
@@ -293,3 +289,30 @@ def stale_lockfiles(workspace, changed):
             if os.path.isfile(os.path.join(workspace, relative)) and relative not in changed:
                 missing.append(relative)
     return sorted(set(missing))
+
+
+def describe_manual_findings(state):
+    """List blocking reviews first; a long advisory list must not hide them."""
+    manual = [issue for issue in state.get("investigated_issues", [])
+              if issue.get("remediation_mode") == "manual_review"]
+    blockers = [issue for issue in manual if requires_manual_review(issue)]
+    advisories = [issue for issue in manual if not requires_manual_review(issue)]
+    sections = []
+    for title, issues in (("Blocking findings requiring manual review", blockers),
+                          ("Non-blocking advisory findings", advisories)):
+        if not issues:
+            continue
+        lines = [f"\n\n### {title} ({len(issues)})"]
+        # Keep PR descriptions bounded, prioritizing blocking evidence.
+        limit = 40 if title.startswith("Blocking") else 20
+        for issue in issues[:limit]:
+            finding = issue.get("original_finding") or {}
+            file = finding.get("file") or (issue.get("affected_files") or [""])[0]
+            location = f" ({file}:{finding.get('line') or '?'})" if file else ""
+            description = str(issue.get("description") or finding.get("issue") or "Finding")[:250].replace("\n", " ")
+            reason = str(issue.get("remediation_reason") or "No verified compatible automatic repair available.")[:160].replace("\n", " ")
+            lines.append(f"- {description}{location}: {reason}")
+        if len(issues) > limit:
+            lines.append(f"- {len(issues) - limit} additional findings; see the full CodeSentinel report.")
+        sections.append("\n".join(lines))
+    return "".join(sections)

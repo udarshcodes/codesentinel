@@ -26,7 +26,7 @@ def strip_conversational_comments(text: str) -> str:
     return "\n".join(cleaned)
 
 
-def apply_patch(diff_content: str, repo_local_path: str, target_file: str) -> dict:
+def apply_patch(diff_content: str, repo_local_path: str, target_file: str, *, change_guard=None) -> dict:
     """
     Parses <<<SEARCH>>> and <<<REPLACE>>> blocks from diff_content and applies
     them to target_file in repo_local_path.
@@ -153,6 +153,11 @@ def apply_patch(diff_content: str, repo_local_path: str, target_file: str) -> di
                 tomllib.loads(content)
         except ValueError as error:
             return {'success': False, 'stderr': f'Structured file syntax error after patch application: {error}'}
+
+        if change_guard is not None:
+            rejection = change_guard(original_content, content)
+            if rejection:
+                return {"success": False, "stderr": rejection}
 
         write_newline = "\n"
         if isinstance(original_newlines, tuple):

@@ -1449,6 +1449,18 @@ async def agent_static_analysis(state: PipelineState):
                                     }
                                 )
                                 break  # One finding per line is enough
+                    if ext == ".py":
+                        from tools.credential_evidence import python_credential_fallback_lines
+                        for lineno, description in python_credential_fallback_lines(content):
+                            findings.append({
+                                "file": rel_path,
+                                "issue": f"{description} detected on line {lineno}. Avoid literal credential defaults.",
+                                "tool": "secrets_scanner",
+                                "rule": "credential-environment-fallback",
+                                "severity": "HIGH",
+                                "line": lineno,
+                                "category": "security",
+                            })
             except Exception:
                 pass
 

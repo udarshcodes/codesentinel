@@ -220,3 +220,15 @@ it('shows matching functional test evidence independently of residual security f
   expect(screen.queryByText('Unexecuted Node suite')).toBeNull();
   expect(screen.queryByText('Security finding')).toBeNull();
 });
+
+it('separates blocking manual findings from advisories even when an old scan says verified', () => {
+  render(<PRSummary state={{status:'NEEDS_REVIEW', pr_url:'https://github.com/example/project/pull/1',
+    investigated_issues:[
+      {id:1, severity:'high', category:'security', remediation_mode:'manual_review'},
+      {id:2, severity:'low', remediation_mode:'manual_review'}
+    ], validation_results:[{passed:true,tests_executed:true}], security_verified:true}} />);
+  expect(screen.getByText('Advisory Findings:').nextElementSibling.textContent).toBe('1');
+  expect(screen.getByText('Blocking Manual Reviews:').nextElementSibling.textContent).toBe('1');
+  expect(screen.getByText('Scan passed; manual review required')).toBeTruthy();
+  expect(screen.getByText('Draft Pull Request Created')).toBeTruthy();
+});

@@ -176,7 +176,7 @@ If no bugs, return: {{"found": false}}"""
         # Credential/hash findings cannot be declared safe from a model's
         # "demo only" assertion. Keep these visible for human review rather
         # than automatically changing credential/authentication contracts.
-        if (identity and identity[0] == "hardcoded-password") or (
+        if finding.get("tool") == "secrets_scanner" or (identity and identity[0] == "hardcoded-password") or (
                 finding.get("tool") == "bandit" and finding.get("rule") in {"B105", "B106", "B107", "B324"}):
             investigated_issues.append({"id": idx, "description": issue_desc,
                                          "severity": finding.get("severity", "high"), "category": "security",
