@@ -181,7 +181,7 @@ Attempt Count: {touched.get("attempt_count")}
         prompt = f"""{CODE_GENERATOR_SYSTEM}
 
 Issue to fix: {plan.get("proposed_action") or plan.get("action") or plan.get("issue_summary")}
-Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
+Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; never introduce third-party imports without existing dependency or source evidence. For query optimization prefer the existing batch/eager-loading API proven by the test contract; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
 {protected_scope_note}
 Original Issue Context: {json.dumps(issue)}
 When test evidence includes a supplied clock, database, mock or other dependency, use that existing object's API exactly as shown in the test. Never replace it with a global API or invent a new query signature.
@@ -199,6 +199,9 @@ Current file content:
             from tools.remediations import request_timeout_patch, npm_dependency_patch, python_dependency_patch, deferred_effect_state_patch
             finding = issue.get("original_finding", {})
             fixed_content = request_timeout_patch(file_content, finding.get("line")) if finding.get("rule") == "B113" else None
+            if not fixed_content and finding.get("tool") == "ast_perf_checker":
+                from tools.python_batch_evidence import batch_loading_patch
+                fixed_content = batch_loading_patch(file_content, finding)
             if finding.get("rule") == "react-hooks/set-state-in-effect":
                 fixed_content = deferred_effect_state_patch(file_content, finding.get("line"))
             if finding.get("ecosystem") == "npm" and finding.get("recommended_version"):
@@ -360,6 +363,9 @@ Current file content:
             "Failed to generate code patches: API Rate Limit Exceeded or LLM failure.",
         )
 
+    if any(p.get("applied") for p in new_patches):
+        from tools.pipeline_outcome import invalidated_security_evidence
+        result.update(invalidated_security_evidence())
     return result
 
 

@@ -4,6 +4,7 @@ import shlex
 import re
 from models.pipeline_state import PipelineState
 from tools.confidence_calc import calculate_pipeline_confidence
+from tools.pipeline_outcome import invalidated_security_evidence
 from tools.sandbox_runner import run_sandboxed_subprocess
 from tools.safe_repo import safe_path_exists, safe_read_text
 
@@ -113,7 +114,7 @@ async def agent_validator(state: PipelineState):
                   "build_failed": syntax_failure, "files_passed": 0, "files_validated": 0,
                   "failed_issue_ids": [patch.get('patch_id') for patch in patches if syntax_failure and patch.get('file', '').endswith('pyproject.toml')],
                   "logs": "Dependency preparation failed: " + dependencies["error"]}
-        return {"validation_results": list(validation_results) + [result], "security_verified": False,
+        return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence(),
                 'retry_count': state.get('retry_count', 0) + int(syntax_failure)}
 
     all_passed = True
@@ -334,7 +335,7 @@ async def agent_validator(state: PipelineState):
                           "failed_issue_ids": [p.get("patch_id") for p in changed_manifests] if repair_conflict else [], "tests_executed": False,
                           "logs": "Node dependency preparation failed. A synchronized npm lockfile with supported registry packages is required.\n" +
                                   (res.get("stdout", "") + "\n" + res.get("stderr", ""))[-6000:]}
-                return {"validation_results": list(validation_results) + [result], "security_verified": False}
+                return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence()}
 
             project_built = False
             if "scripts" in pkg and "build" in pkg["scripts"]:
@@ -515,10 +516,12 @@ async def agent_validator(state: PipelineState):
             test_logs += "\nNo recognized test frameworks found to execute.\n"
 
     investigated_issues = state.get("investigated_issues", [])
-    from tools.test_evidence import failed_patch_ids, suite_failure_targets, bounded_diagnostics
+    from tools.test_evidence import collection_import_patch_ids, failed_patch_ids, suite_failure_targets, bounded_diagnostics
     issue_failure_context = {}
     for label, failure in suite_failure_logs:
         ids = failed_patch_ids(repo_local_path, failure, latest_attempts.values(), investigated_issues, suite=label)
+        if label == 'Python':
+            ids = list(dict.fromkeys(ids + collection_import_patch_ids(repo_local_path, failure, patches)))
         failed_issue_ids.extend(ids)
         targets = suite_failure_targets(repo_local_path, failure, suite=label)
         for issue_id in ids:
@@ -586,7 +589,7 @@ async def agent_validator(state: PipelineState):
         }
     )
 
-    security_clean = state.get("security_verified", False)
+    security_clean = workspace_validated and state.get("security_verified", False)
     confidence = calculate_pipeline_confidence(
         state,
         tests_passed=files_passed,
@@ -601,6 +604,7 @@ async def agent_validator(state: PipelineState):
         "unresolvable_fixes": unresolvable_fixes,
         "retry_count": retry_count,
         "touched_symbols": touched_symbols,
+        **(invalidated_security_evidence() if not workspace_validated else {}),
     }
 
 

@@ -1,7 +1,7 @@
 from models.pipeline_state import PipelineState
 from agents.static_analysis import agent_static_analysis
 import os
-from tools.pipeline_outcome import requires_manual_review
+from tools.pipeline_outcome import requires_manual_review, invalidated_security_evidence
 
 
 def _manual_security_diagnostics(state, residuals):
@@ -50,9 +50,8 @@ async def agent_security_verifier(state: PipelineState):
             or latest.get("build_failed") or latest.get("suite_failed") or latest.get("infrastructure_error")):
         # Validation failed — pass through so orchestrator can track retries
         return {
-            "security_verified": False,
+            **invalidated_security_evidence(),
             "security_retry_count": existing_retries,
-            "security_retry_context": [{"issue": "Security verification was not run because validation failed."}],
         }
 
     patches = state.get("patches", [])
@@ -65,7 +64,7 @@ async def agent_security_verifier(state: PipelineState):
 
     if not modified_files:
         manual = _manual_security_diagnostics(state, [])
-        return {"security_verified": not manual, "security_retry_context": manual, "security_retryable": False,
+        return {"security_verification_pending": False, "security_verified": not manual, "security_retry_context": manual, "security_retryable": False,
                 "security_retry_issue_ids": [], "security_infrastructure_error": False}
 
     # Re-run full static analysis to get all findings
@@ -167,6 +166,7 @@ async def agent_security_verifier(state: PipelineState):
                     retry_ids.append(issue["id"])
                     break
         return {
+            "security_verification_pending": False,
             "security_verified": False,
             "security_retryable": bool(retry_ids),
             "security_retry_issue_ids": retry_ids,
@@ -175,5 +175,5 @@ async def agent_security_verifier(state: PipelineState):
             "security_infrastructure_error": infrastructure_error,
         }
 
-    return {"security_verified": True, "security_retry_context": [], "security_retryable": False,
+    return {"security_verification_pending": False, "security_verified": True, "security_retry_context": [], "security_retryable": False,
                 "security_retry_issue_ids": [], "security_infrastructure_error": False}

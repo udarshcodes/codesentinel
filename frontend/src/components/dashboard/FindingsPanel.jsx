@@ -44,10 +44,9 @@ export default function FindingsPanel({ state }) {
         const test = finding?.test_evidence
         // Test-backed functional findings can show their own evidence without
         // claiming unrelated scanner risks have been resolved.
-        const suiteValidated = (validation?.passed === true || validation?.workspace_validated === true) &&
-          validation.tests_executed === true && !(validation.failed_issue_ids || []).some(failed => String(failed) === String(issueId))
+        const suiteValidated = validation && !(validation.failed_issue_ids || []).some(failed => String(failed) === String(issueId))
         const tested = finding?.category?.toLowerCase() === 'functional' && test?.suite && test.tests?.length > 0 &&
-          suiteValidated && !validation.build_failed && !validation.suite_failed && !validation.infrastructure_error &&
+          suiteValidated && !validation.build_failed && !validation.infrastructure_error &&
           validation.test_suites?.some(suite => suite.name === test.suite && suite.status === 'SUCCESS') &&
           (!Array.isArray(state.material_files) || state.material_files.includes(finding.file))
         return tested ? 'Tests Passed' : 'Needs Review'

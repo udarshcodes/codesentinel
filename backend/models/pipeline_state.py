@@ -58,6 +58,7 @@ class PipelineState(TypedDict, total=False):
     last_llm_exhaustion_at: NotRequired[str]
     
     confidence_score: float
+    security_verification_pending: NotRequired[bool]
     security_retry_context: NotRequired[list]
     security_infrastructure_error: NotRequired[bool]
     scanner_failures: NotRequired[list]

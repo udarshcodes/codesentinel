@@ -122,6 +122,49 @@ def enrich_findings(repo, findings, logs, suite="Python"):
     return updated
 
 
+def collection_import_patch_ids(repo, logs, patches):
+    """Attribute missing-import collection errors only to diffs adding that root.
+
+    Require a traceback location in implementation source, verify the current
+    import, and inspect the actual accepted unified diff (not model text).
+    """
+    from tools.python_import_guard import absolute_import_roots
+
+    matched = []
+    frames = set()
+    for line in logs.splitlines():
+        frame = re.match(r'^(?:File ")?(?:/sandbox/repo/)?([\w./-]+\.py)(?::\d+:|", line \d+)', line.strip())
+        if frame:
+            path = frame[1]
+            if not path.startswith("/") and not is_test_file(path) and not any(part in {"", ".", ".."} for part in path.split("/")):
+                frames.add(path)
+        missing = re.search(r"ModuleNotFoundError: No module named ['\"]([\w.]+)['\"]", line)
+        if not missing:
+            continue
+        root = missing[1].split(".")[0]
+        for path in frames:
+            _, tree = _parse(repo, path)
+            if tree is None or root not in absolute_import_roots(tree):
+                continue
+            for patch in patches:
+                if patch.get("file") != path or not patch.get("applied") or patch.get("excluded_from_validation") or patch.get("patch_id") is None:
+                    continue
+                added = set()
+                removed = set()
+                for diff_line in patch.get("diff", "").splitlines():
+                    if not diff_line.startswith(("+", "-")) or diff_line.startswith(("+++", "---")):
+                        continue
+                    try:
+                        roots = absolute_import_roots(ast.parse(diff_line[1:].strip()))
+                    except SyntaxError:
+                        continue
+                    (added if diff_line.startswith("+") else removed).update(roots)
+                if root in added - removed:
+                    matched.append(patch["patch_id"])
+        frames.clear()
+    return list(dict.fromkeys(matched))
+
+
 def failed_patch_ids(repo, logs, patches, issues, suite="Python"):
     """Associate failures with actual planned implementation symbols/files, not the last patch."""
     targets = suite_failure_targets(repo, logs, suite)

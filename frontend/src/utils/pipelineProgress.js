@@ -100,6 +100,7 @@ export function getAgentStatus(agentKey, state, flags) {
     if (agentKey === 'security_verifier' && state.security_verified !== true) return { displayStatus: 'Not Run', statusType: 'skipped' };
     if (agentKey === 'pr_author') return { displayStatus: 'Not Required', statusType: 'skipped' };
   }
+  if (agentKey === 'security_verifier' && state.security_verification_pending && !isActive) return { displayStatus: 'Not Run', statusType: 'skipped' };
   if (isSkipped) return { displayStatus: 'Skipped', statusType: 'skipped' };
   
   if (isActive) {

@@ -141,6 +141,11 @@ def apply_patch(diff_content: str, repo_local_path: str, target_file: str, *, ch
                     "stderr": f"SyntaxError after patch application: {e}",
                 }
 
+            from tools.python_import_guard import unsupported_imports
+            missing = unsupported_imports(repo_local_path, target_file, original_content, content)
+            if missing:
+                return {"success": False, "stderr": "Rejected newly introduced Python imports without repository or dependency evidence: " + ", ".join(missing) + ". Use the existing project API; do not add an unrelated dependency."}
+
         try:
             if target_file.endswith('.json'):
                 import json

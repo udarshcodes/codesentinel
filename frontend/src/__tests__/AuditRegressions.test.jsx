@@ -232,3 +232,32 @@ it('separates blocking manual findings from advisories even when an old scan say
   expect(screen.getByText('Scan passed; manual review required')).toBeTruthy();
   expect(screen.getByText('Draft Pull Request Created')).toBeTruthy();
 });
+
+it('keeps successful mapped suites visible when another language fails', () => {
+  render(<FindingsPanel state={{
+    status: 'NEEDS_REVIEW', security_verified: false, material_files: ['app.py', 'web.js'],
+    investigated_issues: [
+      {id: 1, description: 'Python collection failure', severity: 'high', original_finding: {file: 'app.py', category: 'functional', test_evidence: {suite: 'Python', tests: [{node: 'test_app.py::test_behavior'}]}}},
+      {id: 2, description: 'Node behavior repaired', severity: 'high', original_finding: {file: 'web.js', category: 'functional', test_evidence: {suite: 'Node.js (package.json)', tests: [{node: 'test.js'}]}}}
+    ],
+    patches: [1, 2].map(patch_id => ({patch_id, applied: true})),
+    validation_results: [{passed: false, tests_executed: false, suite_failed: true, failed_issue_ids: [1],
+      test_suites: [{name: 'Python', status: 'FAILED'}, {name: 'Node.js (package.json)', status: 'SUCCESS'}]}]
+  }} />);
+  fireEvent.change(screen.getByRole('combobox', {name: 'Filter status'}), {target: {value: 'tests passed'}});
+  expect(screen.getByText('Node behavior repaired')).toBeTruthy();
+  expect(screen.queryByText('Python collection failure')).toBeNull();
+});
+
+it('does not display residual evidence from a previous security scan when validation blocks the current scan', () => {
+  render(<PRSummary state={{
+    status: 'NEEDS_REVIEW', security_verification_pending: true, security_verified: false,
+    completed_nodes: ['validator', 'security_verifier', 'pr_author'], security_retry_count: 2,
+    security_retry_context: [{issue: 'Stale finding from previous patch'}],
+    validation_results: [{passed: false, suite_failed: true, tests_executed: false}],
+    pr_url: 'https://github.com/example/repo/pull/1'
+  }} />);
+  expect(screen.getByText('Not Run')).toBeTruthy();
+  expect(screen.queryByText('Stale finding from previous patch')).toBeNull();
+  expect(screen.getByText('Completed with Review Required')).toBeTruthy();
+});
