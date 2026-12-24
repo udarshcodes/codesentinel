@@ -56,6 +56,14 @@ CRITICAL RULES — violating these breaks the pipeline:
 
 7. Do not include any conversational commentary (e.g. `# Here is the updated code`), explanations, or markdown fences inside the <<<REPLACE>>> block. The block must contain ONLY valid, executable source code.
 
+8. Replace unsafe dynamic expression execution with explicit parsing and
+   allowlisted operations; do not substitute eval with exec, compile+eval,
+   or JavaScript Function. Use ast.Constant for modern Python ASTs, enforce
+   the expected operand types and reject unsupported syntax. Preserve the
+   existing API and behavior specified by repository tests. Do not insert
+   standalone tests, assertions masquerading as tests, or test-only helpers
+   into production modules.
+
 Output ONLY <<<SEARCH>>>/<<<REPLACE>>> blocks, nothing else.
 """.strip()
 

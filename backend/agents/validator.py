@@ -46,6 +46,44 @@ def _validate_and_parse_cmd(cmd_str: str) -> list[str]:
     return []
 
 
+def classify_test_suite_status(label, result):
+    """Prefer runner summary counts to incidental zero-test text."""
+    status = result.get("status", "ERROR")
+    output = result.get("stdout", "") + "\n" + result.get("stderr", "")
+    if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", output):
+        return "UNAVAILABLE"
+    # Preserve actual execution errors; pytest's exit 5 specifically means no tests.
+    if status != "SUCCESS":
+        if label == "Python" and result.get("returncode") == 5:
+            return "NO_TESTS"
+        return status
+    clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+    if label.startswith("Node.js"):
+        counts = re.findall(r"(?m)^(?:#|ℹ)[ \t]+tests[ \t]+(\d+)[ \t]*$", clean)
+        if counts:
+            return "SUCCESS" if any(int(n) > 0 for n in counts) else "NO_TESTS"
+        # Jest/Vitest summary lines (as opposed to test case names).
+        counts = re.findall(r"(?mi)^[ \t]*Tests[ \t]*:?[ \t]+(?:.*?,[ \t]*)?(\d+)[ \t]+total\b", clean)
+        if counts:
+            return "SUCCESS" if any(int(n) > 0 for n in counts) else "NO_TESTS"
+    elif label == "Python":
+        if re.search(r"(?m)^=*[ \t]*[1-9]\d* passed\b", clean):
+            return "SUCCESS"
+    elif label == "Rust":
+        counts = re.findall(r"(?m)^test result: .*?\b(\d+) passed;[ \t]*(\d+) failed;", clean)
+        if counts:
+            return "SUCCESS" if any(int(p) + int(f) > 0 for p, f in counts) else "NO_TESTS"
+    elif label == "Go":
+        if re.search(r"(?m)^ok[ \t]+", clean):
+            return "SUCCESS"
+        if re.search(r"(?m)^\?[ \t]+.*\[no test files\]", clean):
+            return "NO_TESTS"
+    # Anchored runner messages only: never match test names or unrelated text.
+    if re.search(r"(?mi)^[ \t]*(?:ran[ \t]+0 tests?\b|no tests ran\b|no tests found\b|0 tests?\b|=+[ \t]*no tests ran\b)", clean):
+        return "NO_TESTS"
+    return status
+
+
 async def agent_validator(state: PipelineState):
     validation_results = state.get("validation_results", [])
     if state.get("approval_decision") == "rejected":
@@ -457,18 +495,7 @@ async def agent_validator(state: PipelineState):
         for label, cmd, cwd in suites:
             res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
             output = res.get("stdout", "") + "\n" + res.get("stderr", "")
-            status = res.get("status", "ERROR")
-            no_tests = bool(re.search(r"\b(?:ran\s+)?0\s+tests?\b|no tests ran|zero tests|no tests found|(?m:^# tests 0$)", output.lower()))
-            # 'go test ./...' can report no test files in *some* packages,
-            # while still executing tests in others.
-            if label == "Go" and "no test files" in output and not re.search(r"(?m)^ok\s", output):
-                no_tests = True
-            # Cargo may have a passing library suite and an empty doc-test suite.
-            if label == "Rust" and re.search(r"\b[1-9]\d* passed\b", output):
-                no_tests = False
-            effective_status = "NO_TESTS" if no_tests and (status == "SUCCESS" or res.get("returncode") == 5) else status
-            if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", output):
-                effective_status = "UNAVAILABLE"
+            effective_status = classify_test_suite_status(label, res)
             test_suites.append({"name": label, "status": effective_status,
                                 "logs": bounded_diagnostics(output)})
             test_logs += f"\n[{label} Test Results: {effective_status}]\n{bounded_diagnostics(output)}\n"

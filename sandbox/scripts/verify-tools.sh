@@ -63,6 +63,7 @@ check_tool "rustc"
 verify_exec rustc --version
 check_tool "cargo"
 verify_exec cargo --version
+verify_exec cargo clippy --version
 
 # Java / Maven / Gradle
 check_tool "java"

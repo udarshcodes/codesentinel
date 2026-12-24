@@ -20,7 +20,7 @@ The CodeSentinel worker operates on untrusted repositories (which may contain ma
 * **Python**: 3.10
 * **Node.js**: 20.x
 * **Go**: 1.21.8
-* **Rust (Cargo)**: 1.75.0
+* **Rust (Cargo and Clippy)**: 1.75.0
 * **Java**: 17
 * **Maven**: 3.9.6
 * **Gradle**: 8.5

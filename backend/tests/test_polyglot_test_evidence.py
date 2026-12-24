@@ -307,3 +307,11 @@ async def test_maintainability_findings_are_advisory_not_dismissed(polyglot):
     assert len(result["investigated_issues"]) == 2
     assert all(issue["remediation_mode"] == "manual_review" for issue in result["investigated_issues"])
     assert not result["dismissed_findings"]
+
+
+def test_indirect_compile_eval_is_rejected_without_blocking_unrelated_edits():
+    from agents.code_generator import introduces_dynamic_execution_replacement
+    before = "def calculate(text):\n    return eval(text)\n"
+    after = "def calculate(text):\n    compiled = compile(text, '<formula>', 'eval')\n    return eval(compiled)\n"
+    assert introduces_dynamic_execution_replacement("formula.py", before, after)
+    assert not introduces_dynamic_execution_replacement("formula.py", before, before + "\nvalue = 1\n")

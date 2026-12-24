@@ -377,20 +377,23 @@ def introduces_dynamic_execution_replacement(path, before, after):
                     len(re.findall(function_call, after)) > len(re.findall(function_call, before)))
     if path.endswith(".py"):
         try:
+            from collections import Counter
+
             def calls(text, name):
-                return sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
-                           for node in ast.walk(ast.parse(text)))
-            # A common superficially safe repair wraps the same evaluator in
-            # compile(ast_tree, ...). This still executes Python code and is
-            # not a direct arithmetic interpreter.
-            def compiled_eval(text):
-                return sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "eval"
-                           and bool(node.args) and isinstance(node.args[0], ast.Call)
-                           and isinstance(node.args[0].func, ast.Name) and node.args[0].func.id == "compile"
-                           for node in ast.walk(ast.parse(text)))
-            return calls(before, "eval") > 0 and (
-                calls(after, "exec") > calls(before, "exec") or compiled_eval(after) > compiled_eval(before)
-            )
+                return Counter(ast.dump(node, include_attributes=False)
+                               for node in ast.walk(ast.parse(text))
+                               if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                               and node.func.id == name)
+
+            original_eval = calls(before, "eval")
+            # Detect indirect compile-then-eval, replacement eval expressions,
+            # or new exec calls. Unchanged eval calls in unrelated code do not
+            # block an independent repair; the final scan remains mandatory.
+            return bool(original_eval and (
+                calls(after, "eval") - original_eval
+                or calls(after, "exec") - calls(before, "exec")
+                or (calls(after, "eval") and calls(after, "compile") - calls(before, "compile"))
+            ))
         except SyntaxError:
             return False
     return False

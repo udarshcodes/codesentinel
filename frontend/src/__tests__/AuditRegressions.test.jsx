@@ -187,3 +187,18 @@ it('accounts for scanner severity aliases and keeps unknown severity filterable'
     expect(screen.queryAllByRole('button').filter(button => /Scanner error|Scanner warning|Scanner info|Unclassified severity/.test(button.textContent))).toHaveLength(1);
   }
 });
+
+it('distinguishes missing scanner coverage from residual vulnerabilities after passing tests', () => {
+  render(<PRSummary state={{status:'NEEDS_REVIEW', pr_url:'https://github.com/example/repo/pull/1',
+    validation_results:[{passed:true,tests_executed:true,test_suites:[{name:'Node.js (package.json)',status:'SUCCESS'}]}],
+    security_infrastructure_error:true, security_verified:false, security_retry_count:1,
+    security_retry_context:[
+      {kind:'scanner_failure',tool:'Cargo clippy',issue:'Clippy is missing'},
+      {tool:'bandit',file:'app.py',line:3,issue:'Unsafe execution'}
+    ]}} />);
+  expect(screen.getByText('Coverage Incomplete', {exact:true})).toBeTruthy();
+  expect(screen.getByText('Clippy is missing')).toBeTruthy();
+  expect(screen.getByText('Unsafe execution')).toBeTruthy();
+  expect(screen.getByText('Residual finding')).toBeTruthy();
+  expect(screen.getByText('Draft Pull Request Created')).toBeTruthy();
+});

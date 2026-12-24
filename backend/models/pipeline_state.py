@@ -57,6 +57,8 @@ class PipelineState(TypedDict, total=False):
     
     confidence_score: float
     security_retry_context: NotRequired[list]
+    security_infrastructure_error: NotRequired[bool]
+    scanner_failures: NotRequired[list]
     unresolvable_fixes: NotRequired[list]
     pr_error: NotRequired[str]
     task_id: NotRequired[str]

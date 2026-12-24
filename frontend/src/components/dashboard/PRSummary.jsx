@@ -80,7 +80,7 @@ export default function PRSummary({ state }) {
 
   const validationStatus = validationResults.at(-1)?.infrastructure_error ? "Environment Unavailable" : validationRan ? (allTestsPassed ? "Verified" : "Review Required") : "Not Run";
   const securityRan = securityVerified || state.completed_nodes?.includes("security_verifier") || state.last_completed_node === "security_verifier" || (state.security_retry_count || 0) > 0;
-  const securityStatus = securityVerified ? "Verified" : securityRan ? "Review Required" : "Not Run";
+  const securityStatus = securityVerified ? "Verified" : state.security_infrastructure_error ? "Coverage Incomplete" : securityRan ? "Review Required" : "Not Run";
 
   const handleRetryPR = async () => {
     setIsRetrying(true);
@@ -236,6 +236,21 @@ export default function PRSummary({ state }) {
           </div>
         </div>
       </div>
+
+      {state.security_retry_context?.length > 0 && (
+        <details open className="bg-background rounded-xl p-6 border border-border mb-6">
+          <summary className="cursor-pointer font-medium">Security verification diagnostics ({state.security_retry_context.length})</summary>
+          <ul className="mt-3 space-y-3">
+            {state.security_retry_context.map((item, index) => (
+              <li key={index} className="text-sm border-t border-border pt-3 break-words">
+                <p className="font-medium text-status-warning">{item.kind === 'scanner_failure' ? 'Coverage incomplete' : 'Residual finding'}</p>
+                <p className="text-muted-foreground text-xs">{[item.tool, item.file && `${item.file}${item.line ? ':' + item.line : ''}`].filter(Boolean).join(' · ')}</p>
+                <p className="mt-1 whitespace-pre-wrap">{item.issue || 'Verification requires review'}</p>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
 
       <div className="bg-background rounded-xl p-6 border border-border">
         {pr_url ? (

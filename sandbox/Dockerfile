@@ -64,7 +64,7 @@ RUN wget -qO rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown
     && hash=$(awk '{print $1}' rustup-init.sha256) \
     && echo "${hash}  rustup-init" | sha256sum -c - \
     && chmod +x rustup-init \
-    && ./rustup-init -y --default-toolchain ${RUST_VERSION} --profile minimal \
+    && ./rustup-init -y --default-toolchain ${RUST_VERSION} --profile minimal --component clippy \
     && rm rustup-init rustup-init.sha256
 ENV PATH="/opt/rust/bin:${PATH}"
 
