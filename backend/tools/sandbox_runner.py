@@ -1,5 +1,6 @@
 import os
 import shutil
+import stat
 import subprocess
 import threading
 import uuid
@@ -258,7 +259,12 @@ def run_sandboxed_subprocess(
         if matches and not (runtime and scanner_command):
             docker_cmd.extend(["-v", f"{packages}:/opt/codesentinel/project-deps:ro", "-e", "PYTHONPATH=/opt/codesentinel/project-deps"])
             break
-    node_modules = _node_dependencies.get(os.path.realpath(actual_cwd))
+    # Never attach npm's nested mounts to unrelated language/scanner commands.
+    executable = os.path.basename(cmd[0])
+    uses_node = executable in {"node", "nodejs", "npm", "npx", "pnpm", "yarn", "eslint", "tsc", "jest", "vitest"} or cmd[0].replace("\\", "/").startswith(("./node_modules/", "node_modules/"))
+    node_modules = _node_dependencies.get(os.path.realpath(actual_cwd)) if uses_node else None
+    mountpoint = None
+    created_mountpoint = None
     if node_modules:
         docker_cmd.extend(["-v", f"{node_modules}:/sandbox/repo/node_modules:ro"])
         docker_cmd.extend(["--tmpfs", "/sandbox/repo/node_modules/.vite-temp:size=128m,mode=1777",
@@ -312,6 +318,19 @@ def run_sandboxed_subprocess(
     container_cleaned = False
     
     try:
+        if node_modules:
+            # OCI cannot create the nested mount target under a read-only repo
+            # bind. Create an empty directory on the host BEFORE starting Docker,
+            # never follow a repository-controlled symlink, and only remove our
+            # own empty directory after the container has been cleaned up.
+            mountpoint = os.path.join(os.path.realpath(actual_cwd), "node_modules")
+            try:
+                os.mkdir(mountpoint)
+                created_mountpoint = os.lstat(mountpoint)
+            except FileExistsError:
+                pass
+            if not stat.S_ISDIR(os.lstat(mountpoint).st_mode):
+                raise ValueError("Unsafe node_modules mount target: expected a real directory.")
         kwargs = {}
         if os.name == 'posix':
             kwargs['start_new_session'] = True
@@ -384,6 +403,17 @@ def run_sandboxed_subprocess(
         
         if not container_cleaned:
             print(f"WARNING: Failed to cleanup sandbox container {container_name}")
+        elif created_mountpoint is not None:
+            try:
+                if os.path.samestat(os.lstat(mountpoint), created_mountpoint):
+                    os.rmdir(mountpoint)  # Never remove existing repository content.
+            except OSError:
+                pass
+
+    # Docker reports container startup failures as exit 125; these are not
+    # failing assertions and must never be used as functional repair evidence.
+    if returncode == 125:
+        status = "UNAVAILABLE"
 
     return {
         "status": status,

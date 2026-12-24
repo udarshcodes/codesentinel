@@ -6,6 +6,13 @@ function normalizeCategory(category = 'Code Quality') {
   return ({security: 'Security', dependency: 'Dependency', quality: 'Code Quality', 'code quality': 'Code Quality', performance: 'Performance', functional: 'Functional'})[value] || category
 }
 
+function normalizeSeverity(severity) {
+  const value = String(severity ?? '').trim().toLowerCase()
+  const aliases = {critical: 'critical', high: 'high', error: 'high', medium: 'medium', warning: 'medium',
+    low: 'low', info: 'low', informational: 'low'}
+  return Object.hasOwn(aliases, value) ? aliases[value] : 'unrated'
+}
+
 function issueEvidence(state, id) {
   const attempts = (state.patches || []).filter(p => String(p.patch_id ?? p.issue_id ?? p.issue) === String(id))
   const validation = state.validation_results?.at(-1)
@@ -68,12 +75,12 @@ export default function FindingsPanel({ state }) {
         issues.push({
           id,
           title,
-          severity: issue.severity?.toLowerCase() || 'high',
+          severity: normalizeSeverity(issue.severity ?? issue.original_finding?.severity),
           category,
           description: issue.description || issue.root_cause || issue.original_finding?.issue || 'No description provided.',
           file: issue.affected_files?.[0] || issue.file || issue.original_finding?.file || 'unknown',
           line: issue.line || issue.location || issue.original_finding?.line || null,
-          status: issue.remediation_mode === 'manual_review' ? (['high', 'critical'].includes(issue.severity?.toLowerCase()) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Confirmed'),
+          status: issue.remediation_mode === 'manual_review' ? (['high', 'critical', 'unrated'].includes(normalizeSeverity(issue.severity ?? issue.original_finding?.severity)) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Confirmed'),
           evidence: issue.evidence || issue.original_finding?.evidence || '',
           remediation: issue.remediation_reason || issue.original_finding?.remediation_reason || issue.remediation || issue.suggested_fix || (issue.remediation_mode === 'manual_review' ? 'This finding requires manual review; no verified automatic repair was applied.' : '')
         })
@@ -94,12 +101,12 @@ export default function FindingsPanel({ state }) {
         issues.push({
           id,
           title,
-          severity: f.severity?.toLowerCase() || 'low',
+          severity: normalizeSeverity(f.severity),
           category,
           description: f.description || f.issue || 'No description provided.',
           file: f.file || 'unknown',
           line: f.line || null,
-          status: f.remediation_mode === 'manual_review' ? (['high', 'critical'].includes(f.severity?.toLowerCase()) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Identified'),
+          status: f.remediation_mode === 'manual_review' ? (['high', 'critical', 'unrated'].includes(normalizeSeverity(f.severity)) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Identified'),
           evidence: f.evidence || '',
           remediation: f.remediation_reason || f.remediation || f.suggested_fix || ''
         })
@@ -138,13 +145,14 @@ export default function FindingsPanel({ state }) {
     high: allIssues.filter(i => i.severity === 'high' || i.severity === 'critical').length,
     medium: allIssues.filter(i => i.severity === 'medium').length,
     low: allIssues.filter(i => i.severity === 'low').length,
+    unrated: allIssues.filter(i => i.severity === 'unrated').length,
     resolved: allIssues.filter(i => i.status === 'Fixed').length,
     review: allIssues.filter(i => i.status === 'Needs Review').length,
     isRemediationCandidates: state.investigated_issues?.length > 0
   }
 
   const getSeverityBadge = (severity) => {
-    const s = severity?.toLowerCase() || 'low'
+    const s = normalizeSeverity(severity)
     switch (s) {
       case 'critical':
       case 'high':
@@ -152,7 +160,7 @@ export default function FindingsPanel({ state }) {
       case 'medium':
         return <span className="bg-[#F59E0B]/10 text-status-warning border border-[#F59E0B]/30 px-2 py-0.5 rounded text-xs font-semibold uppercase tracking-wider">Medium</span>
       default:
-        return <span className="bg-muted text-muted-foreground border border-border px-2 py-0.5 rounded text-xs font-semibold uppercase tracking-wider">Low</span>
+        return <span className="bg-muted text-muted-foreground border border-border px-2 py-0.5 rounded text-xs font-semibold uppercase tracking-wider">{s === 'low' ? 'Low' : 'Unrated'}</span>
     }
   }
   
@@ -194,6 +202,13 @@ export default function FindingsPanel({ state }) {
             <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">Low</span>
             <span className="font-medium text-foreground">{counts.low}</span>
           </div>
+          {counts.unrated > 0 && <>
+            <div className="w-px h-8 bg-border"></div>
+            <div className="flex flex-col">
+              <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">Unrated</span>
+              <span className="font-medium text-foreground">{counts.unrated}</span>
+            </div>
+          </>}
           <div className="w-px h-8 bg-border"></div>
           <div className="flex flex-col">
             <span className="text-muted-foreground text-xs uppercase tracking-wider font-semibold mb-1">Resolved</span>
@@ -223,6 +238,7 @@ export default function FindingsPanel({ state }) {
               <option value="high">High/Critical</option>
               <option value="medium">Medium</option>
               <option value="low">Low</option>
+              {counts.unrated > 0 && <option value="unrated">Unrated</option>}
             </select>
             <select aria-label="Filter category" className="bg-background border border-border rounded-lg px-3 py-2 text-sm focus:outline-none" value={filterCategory} onChange={e => setFilterCategory(e.target.value)}>
               <option value="all">All Categories</option>

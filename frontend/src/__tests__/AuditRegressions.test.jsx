@@ -172,3 +172,18 @@ it('shows separate test suite outcomes even when another suite failed', () => {
   expect(screen.getByText('No tests found')).toBeTruthy();
   expect(screen.getByText('Completed with Review Required')).toBeTruthy();
 });
+
+it('accounts for scanner severity aliases and keeps unknown severity filterable', () => {
+  render(<FindingsPanel state={{status:'NEEDS_REVIEW', investigated_issues:[
+    {id:1,title:'Scanner error',severity:'ERROR'},
+    {id:2,title:'Scanner warning',severity:'warning'},
+    {id:3,title:'Scanner info',severity:'INFO'},
+    {id:4,title:'Unclassified severity',severity:'unexpected'}
+  ]}} />);
+  const severity = screen.getByRole('combobox', {name:'Filter severity'});
+  for (const [value, title] of [['high','Scanner error'],['medium','Scanner warning'],['low','Scanner info'],['unrated','Unclassified severity']]) {
+    fireEvent.change(severity, {target:{value}});
+    expect(screen.getByText(title)).toBeTruthy();
+    expect(screen.queryAllByRole('button').filter(button => /Scanner error|Scanner warning|Scanner info|Unclassified severity/.test(button.textContent))).toHaveLength(1);
+  }
+});
