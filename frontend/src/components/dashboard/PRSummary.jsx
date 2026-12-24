@@ -78,7 +78,7 @@ export default function PRSummary({ state }) {
   const iconColorClass = isError ? 'text-status-error' : (isWarning ? 'text-status-warning' : 'text-status-success');
   const borderClass = isError ? 'border-[#EF4444]/30' : (isWarning ? 'border-[#F59E0B]/30' : 'border-[#22C55E]/30');
 
-  const validationStatus = validationResults.at(-1)?.infrastructure_error ? "Environment Unavailable" : validationRan ? (allTestsPassed ? "Verified" : "Review Required") : "Not Run";
+  const validationStatus = validationResults.at(-1)?.infrastructure_error ? "Environment Unavailable" : validationRan ? (allTestsPassed ? "Verified" : validationResults.at(-1)?.workspace_validated && validationResults.at(-1)?.tests_executed ? "Applied changes passed; repairs incomplete" : "Review Required") : "Not Run";
   const securityRan = securityVerified || state.completed_nodes?.includes("security_verifier") || state.last_completed_node === "security_verifier" || (state.security_retry_count || 0) > 0;
   const securityStatus = securityVerified ? "Verified" : state.security_infrastructure_error ? "Coverage Incomplete" : securityRan ? "Review Required" : "Not Run";
 
@@ -220,7 +220,7 @@ export default function PRSummary({ state }) {
       <div className="bg-background rounded-xl p-6 border border-border mb-6">
         <h3 className="text-sm font-medium text-foreground mb-4">Verification Status</h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div className={`p-4 rounded-lg border flex items-start gap-3 ${validationStatus === 'Verified' ? 'bg-[#22C55E]/5 border-[#22C55E]/20 text-status-success' : validationStatus === 'Review Required' ? 'bg-[#F59E0B]/5 border-[#F59E0B]/20 text-status-warning' : 'bg-muted border-border text-muted-foreground'}`}>
+          <div className={`p-4 rounded-lg border flex items-start gap-3 ${validationStatus === 'Verified' ? 'bg-[#22C55E]/5 border-[#22C55E]/20 text-status-success' : validationStatus !== 'Not Run' ? 'bg-[#F59E0B]/5 border-[#F59E0B]/20 text-status-warning' : 'bg-muted border-border text-muted-foreground'}`}>
             <Beaker className="w-5 h-5 shrink-0 mt-0.5" />
             <div>
               <div className="font-semibold text-sm">Testing & Validation</div>

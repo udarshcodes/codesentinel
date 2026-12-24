@@ -197,6 +197,15 @@ If no bugs, return: {{"found": false}}"""
         # rather than letting a model invent a path or confuse the two files.
         identity = _finding_identity(finding)
         if identity and identity[0] == "circular-import":
+            graph = state.get("dependency_graph", {})
+            def module_set(cycle):
+                return {p.removesuffix(".py").replace("/", ".").removesuffix(".__init__") for p in cycle}
+            if "eager_cycles" in graph and any(module_set(cycle) == set(identity[1]) for cycle in graph.get("cycles", [])) and not any(
+                    module_set(cycle) == set(identity[1]) for cycle in graph["eager_cycles"]):
+                investigated_issues.append({"id": idx, "description": issue_desc + " (deferred dependency; architectural review)",
+                                             "severity": "low", "category": "quality", "affected_files": [file_path],
+                                             "original_finding": finding, "remediation_mode": "manual_review"})
+                continue
             from tools.test_evidence import is_test_file
             paths = []
             for module in identity[1]:
@@ -205,9 +214,6 @@ If no bugs, return: {{"found": false}}"""
                         paths.append(candidate)
                         break
             if len(paths) >= 2:
-                if file_path in paths:
-                    paths.remove(file_path)
-                    paths.insert(0, file_path)
                 finding = {**finding, "file": paths[0], "cycle_files": paths}
                 investigated_issues.append({"id": idx, "description": "Circular import dependency: " + " -> ".join(paths + paths[:1]),
                                              "severity": finding.get("severity", "high"), "category": "dependency",
@@ -216,7 +222,7 @@ If no bugs, return: {{"found": false}}"""
 
         # Keep corroborated maintainability-only scanner findings as advisory,
         # rather than generating a second, riskier automatic deletion/refactor.
-        if str(finding.get("rule") or "").lower() in {"no-unused-vars", "r0915", "too-many-statements"}:
+        if str(finding.get("rule") or "").lower() in {"no-unused-vars", "r0915", "too-many-statements", "dead_code"}:
             advisory = next((f for f in all_findings if f.get("file") == file_path and f.get("line") == finding.get("line") and
                              f.get("tool") in {"dead_code_detector", "long_method_detector"}), None)
             if advisory and not finding.get("test_evidence"):
@@ -226,7 +232,10 @@ If no bugs, return: {{"found": false}}"""
         # model opinion about whether a package appears to be imported.
         verified_dependency = bool(finding.get("ecosystem") and finding.get("package") and
                                    finding.get("cve") not in (None, "", "N/A"))
-        if verified_dependency or finding.get("tool") in BASELINE_TOOLS or finding.get("test_evidence"):
+        # A scanner-confirmed execution sink does not become safe just because
+        # the model asserts it is a demo or its callers are not statically visible.
+        execution_sink = identity and identity[0] in {"dynamic-eval", "shell-execution"}
+        if verified_dependency or execution_sink or finding.get("tool") in BASELINE_TOOLS or finding.get("test_evidence"):
             investigated_issues.append({"id": idx, "description": issue_desc,
                                          "severity": finding.get("severity", "high"),
                                          "category": "dependency" if verified_dependency else finding.get("category", "functional"),

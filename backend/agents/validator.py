@@ -119,6 +119,8 @@ async def agent_validator(state: PipelineState):
     all_passed = True
     logs_list = []
     failed_issue_ids = []
+    rejected_issue_ids = []
+    rejected_repairs = False
     passed_files = set()
     deferred_files = {}
     covered_projects = set()
@@ -127,18 +129,24 @@ async def agent_validator(state: PipelineState):
     latest_attempts = {}
     for index, patch in enumerate(patches):
         latest_attempts[patch.get("patch_id", (patch.get("file"), index))] = patch
-    for patch in latest_attempts.values():
+    # A rejected retry may follow an accepted patch: the accepted content
+    # is still on disk and must be checked too.
+    applied_attempts = {(patch.get("patch_id"), patch.get("file")): patch
+                        for patch in patches if patch.get("applied", True)}
+    validation_attempts = list(applied_attempts.values()) + [
+        patch for patch in latest_attempts.values() if not patch.get("applied", True)]
+    for patch in validation_attempts:
         logs_len_before = len(logs_list)
         target_file = patch.get("file", "")
 
-        if not safe_path_exists(repo_local_path, target_file):
-            logs_list.append(f"[FAILED] {target_file} - file not found")
-            all_passed = False
-            failed_issue_ids.append(patch.get("patch_id"))
+        if not patch.get("applied", True):
+            logs_list.append(f"[REJECTED] {target_file} - patch failed to apply; proposal excluded from workspace checks")
+            rejected_repairs = True
+            rejected_issue_ids.append(patch.get("patch_id"))
             continue
 
-        if not patch.get("applied", True):
-            logs_list.append(f"[FAILED] {target_file} - patch failed to apply, file is unmodified")
+        if not safe_path_exists(repo_local_path, target_file):
+            logs_list.append(f"[FAILED] {target_file} - file not found")
             all_passed = False
             failed_issue_ids.append(patch.get("patch_id"))
             continue
@@ -523,7 +531,10 @@ async def agent_validator(state: PipelineState):
                 issue_failure_context.setdefault(issue_id, []).append(f"[{label}] " + json.dumps(relevant)[:8000])
     # Syntax/build and test evidence can overlap. Do not attribute an unrelated
     # suite failure to whichever file happened to be the last patch.
-    failed_issue_ids = list(dict.fromkeys(i for i in failed_issue_ids if i is not None))
+    # Rejected proposals are not workspace failures, but are still incomplete repairs.
+    workspace_validated = all_passed and build_passed and not suite_failed and bool(passed_files)
+    failed_issue_ids = list(dict.fromkeys(i for i in failed_issue_ids + rejected_issue_ids if i is not None))
+    all_passed = all_passed and not rejected_repairs
     retry_count = state.get("retry_count", 0)
     unresolvable = False
     unresolvable_fixes = list(state.get("unresolvable_fixes", []))
@@ -536,6 +547,9 @@ async def agent_validator(state: PipelineState):
             key = issue_id if issue_id in touched_symbols else str(issue_id)
             if key in touched_symbols:
                 details = "\n".join(issue_failure_context.get(issue_id, []))
+                original_reason = touched_symbols[key].get("last_failure_reason") or ""
+                if issue_id in rejected_issue_ids and original_reason:
+                    continue
                 touched_symbols[key] = {**touched_symbols[key], "last_failure_reason":
                                         details + "\n" + bounded_diagnostics(failure_summary, 4000) if details else bounded_diagnostics(failure_summary, 12000)}
         retry_count += 1
@@ -544,7 +558,7 @@ async def agent_validator(state: PipelineState):
             unresolvable_fixes = list(dict.fromkeys(unresolvable_fixes + failed_issue_ids))
 
     new_validation_results = list(validation_results)
-    files_validated = len({p.get("file") for p in latest_attempts.values()})
+    files_validated = len({p.get("file") for p in validation_attempts})
     files_passed = len(passed_files)
 
     last_patch_id = patches[-1].get("patch_id", 0) if patches else 0
@@ -556,6 +570,8 @@ async def agent_validator(state: PipelineState):
         {
             "patch_id": last_patch_id,
             "passed": all_passed,
+            "workspace_validated": workspace_validated,
+            "rejected_issue_ids": [i for i in rejected_issue_ids if i is not None],
             "unresolvable": unresolvable,
             "logs": "\n".join(logs_list) + "\n\nTest Results:\n" + test_logs,
             "files_validated": files_validated,

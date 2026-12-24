@@ -123,3 +123,110 @@ def deferred_effect_state_patch(source, line):
     new = (f'{indent}const codesentinelEffectReset = setTimeout(() => {setter}({value}), 0);\n'
            f'{indent}return () => clearTimeout(codesentinelEffectReset);\n')
     return '<<<SEARCH>>>\n' + old.rstrip('\n') + '\n<<<REPLACE>>>\n' + new
+
+
+def deferred_cycle_import_patch(source, path, cycle_files):
+    """Narrow repair for a single explicitly aliased peer import used by one function.
+
+    This removes an eager edge, not the underlying architectural dependency.
+    Leave ambiguous name binding, module initialization, exports, and multi-file
+    refactors to the normal review workflow.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    if not path.endswith(".py") or len(cycle_files) < 2 or len(source) > 6000:
+        return None
+    # Only declaration-only modules. Top-level calls, class construction,
+    # conditional initialization, and explicit exports need human reasoning.
+    if any(not isinstance(n, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef))
+           and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)
+                    and isinstance(n.value.value, str)) for n in tree.body):
+        return None
+    modules = {p.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+               for p in cycle_files if p != path}
+    lines = source.splitlines(keepends=True)
+    for node in tree.body:
+        if not isinstance(node, ast.Import) or len(node.names) != 1 or node.lineno != node.end_lineno:
+            continue
+        imported = node.names[0]
+        name = imported.asname
+        if not name or imported.name not in modules:
+            continue
+        if any(isinstance(n, ast.Constant) and n.value == name for n in ast.walk(tree)):
+            continue
+        uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == name]
+        if not uses or any(not isinstance(n.ctx, ast.Load) for n in uses):
+            continue
+        functions = [f for f in tree.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and all(any(n is child for stmt in f.body for child in ast.walk(stmt)) for n in uses)]
+        if len(functions) != 1:
+            continue
+        function = functions[0]
+        if function.decorator_list or function.lineno == function.body[0].lineno:
+            continue
+        if any(isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names
+               or isinstance(n, ast.arg) and n.arg == name
+               or isinstance(n, ast.alias) and n is not imported and (n.asname or n.name.split(".")[0]) == name
+               for n in ast.walk(tree)):
+            continue
+        if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)) and n is not function
+               for stmt in function.body for n in ast.walk(stmt)):
+            continue
+        # A decorated/default-evaluated function elsewhere can invoke this
+        # function during import; do not move imports in such modules.
+        if any(isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and
+               (f.decorator_list or f.args.defaults or any(v is not None for v in f.args.kw_defaults)
+                or f.returns or any(a.annotation for a in ast.walk(f.args) if isinstance(a, ast.arg)))
+               for f in tree.body):
+            continue
+        first = function.body[0]
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            if len(function.body) < 2:
+                continue
+            first = function.body[1]
+        import_text = ast.get_source_segment(source, node)
+        old_line = lines[node.lineno - 1]
+        if not import_text or old_line.strip() != import_text:
+            continue
+        indent = re.match(r"[ \t]*", lines[first.lineno - 1]).group(0)
+        updated = list(lines)
+        updated.insert(first.lineno - 1, indent + import_text + "\n")
+        del updated[node.lineno - 1]
+        candidate = "".join(updated)
+        ast.parse(candidate)
+        return "<<<SEARCH>>>\n" + source.strip("\n") + "\n<<<REPLACE>>>\n" + candidate.strip("\n") + "\n"
+    return None
+
+
+def repository_allows_cycle_deferral(repo, path, source, cycle_files):
+    """Conservative repository evidence check; external consumers remain unknown."""
+    from tools.safe_repo import safe_read_text, safe_walk
+    aliases = {n.names[0].asname for n in ast.parse(source).body
+               if isinstance(n, ast.Import) and len(n.names) == 1 and n.names[0].asname}
+    module = path.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+    for root, dirs, files, _ in safe_walk(repo):
+        dirs[:] = [d for d in dirs if d not in {"node_modules", "venv", ".venv", "target", "__pycache__", "dist", "build"}]
+        for name in files:
+            peer = os.path.relpath(os.path.join(root, name), repo).replace("\\", "/")
+            if peer == path or not peer.endswith(".py"):
+                continue
+            try:
+                other = safe_read_text(repo, peer, max_bytes=500001)
+                if len(other) > 500000:
+                    return False
+                tree = ast.parse(other)
+            except (OSError, ValueError, SyntaxError):
+                return False
+            if peer in cycle_files and any(
+                    not isinstance(n, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef))
+                    and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str))
+                    for n in tree.body):
+                return False
+            if any(isinstance(n, ast.Attribute) and n.attr in aliases
+                   or isinstance(n, ast.ImportFrom) and (n.module == module or n.level)
+                   and any(a.name in aliases or a.name == "*" for a in n.names)
+                   for n in ast.walk(tree)):
+                return False
+    return True
