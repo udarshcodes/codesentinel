@@ -385,7 +385,8 @@ async def run_worker():
                         state["pr_error"] = err_msg
                         await post_event("FAILED", "pipeline_error", {"error": err_msg})
                         sys.exit(1)
-                    res = apply_patch(patch_content, new_path, patch["file"])
+                    from tools.repair_scope import apply_scoped_patch
+                    res = apply_scoped_patch(apply_patch, state, patch_content, new_path, patch["file"], patch.get("patch_id"))
                     if not res.get("success"):
                         err_msg = f"CRITICAL: Failed to reapply patch during reconstruction: {res.get('stderr')}"
                         print(err_msg)

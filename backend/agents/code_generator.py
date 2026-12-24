@@ -10,6 +10,7 @@ from tools.context_pruner import extract_function_context
 from tools.safe_repo import safe_path_exists
 from tools.safe_path import open_safe
 from tools.remediations import introduces_legacy_ast_api
+from tools.repair_scope import apply_scoped_patch, repair_scope_guard
 
 
 def _smart_truncate(file_content: str, issue: dict, target_file: str) -> str:
@@ -108,6 +109,8 @@ async def agent_code_generator(state: PipelineState):
                 continue
 
         issue = next((i for i in investigated_issues if i.get("id") == issue_id), {})
+        if issue.get("remediation_mode") == "manual_review":
+            continue  # A stale or malformed plan cannot authorize a review-only finding.
 
         # Read the actual file content so the LLM can generate a precise fix
         target_file = ""
@@ -171,10 +174,15 @@ Attempt Count: {touched.get("attempt_count")}
                     continue
             cycle_context = ("Circular dependency context (other files are READ ONLY): " + json.dumps(peers) +
                              "\nGenerate SEARCH blocks from the selected target file only. Preserve public behavior; if a single-file repair cannot safely resolve the cycle, do not generate an unrelated edit.")
+        protected_scope_note = ("This file contains other findings that require manual review or have not been approved. "
+                                "Change ONLY the selected issue. Do not change other functions, credential values, "
+                                "hashing or authentication contracts, even if mentioned in diagnostics."
+                                if repair_scope_guard(state, target_file) else "")
         prompt = f"""{CODE_GENERATOR_SYSTEM}
 
 Issue to fix: {plan.get("proposed_action") or plan.get("action") or plan.get("issue_summary")}
 Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
+{protected_scope_note}
 Original Issue Context: {json.dumps(issue)}
 When test evidence includes a supplied clock, database, mock or other dependency, use that existing object's API exactly as shown in the test. Never replace it with a global API or invent a new query signature.
 {failure_context}
@@ -234,7 +242,7 @@ Current file content:
 
                 from tools.patch_applier import apply_patch
 
-                patch_result = apply_patch(fixed_content, repo_local_path, target_file)
+                patch_result = apply_scoped_patch(apply_patch, state, fixed_content, repo_local_path, target_file, issue_id)
 
                 if patch_result["success"]:
                     print(

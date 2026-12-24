@@ -1,4 +1,5 @@
 import { useState, useMemo } from 'react'
+import { normalizeSeverity, requiresManualReview } from '../../utils/findingStatus'
 import { ShieldAlert, FileCode2, ChevronDown, ChevronRight, CheckCircle2, AlertCircle, Search } from 'lucide-react'
 
 function normalizeCategory(category = 'Code Quality') {
@@ -6,12 +7,6 @@ function normalizeCategory(category = 'Code Quality') {
   return ({security: 'Security', dependency: 'Dependency', quality: 'Code Quality', 'code quality': 'Code Quality', performance: 'Performance', functional: 'Functional'})[value] || category
 }
 
-function normalizeSeverity(severity) {
-  const value = String(severity ?? '').trim().toLowerCase()
-  const aliases = {critical: 'critical', high: 'high', error: 'high', medium: 'medium', warning: 'medium',
-    low: 'low', info: 'low', informational: 'low'}
-  return Object.hasOwn(aliases, value) ? aliases[value] : 'unrated'
-}
 
 function issueEvidence(state, id) {
   const attempts = (state.patches || []).filter(p => String(p.patch_id ?? p.issue_id ?? p.issue) === String(id))
@@ -91,7 +86,7 @@ export default function FindingsPanel({ state }) {
           description: issue.description || issue.root_cause || issue.original_finding?.issue || 'No description provided.',
           file: issue.affected_files?.[0] || issue.file || issue.original_finding?.file || 'unknown',
           line: issue.line || issue.location || issue.original_finding?.line || null,
-          status: issue.remediation_mode === 'manual_review' ? ((issue.review_required || ['high', 'critical', 'unrated'].includes(normalizeSeverity(issue.severity ?? issue.original_finding?.severity))) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Confirmed', issue.original_finding),
+          status: issue.remediation_mode === 'manual_review' ? (requiresManualReview(issue) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Confirmed', issue.original_finding),
           evidence: issue.evidence || issue.original_finding?.evidence || '',
           remediation: issue.remediation_reason || issue.original_finding?.remediation_reason || issue.remediation || issue.suggested_fix || (issue.remediation_mode === 'manual_review' ? 'This finding requires manual review; no verified automatic repair was applied.' : '')
         })
@@ -117,7 +112,7 @@ export default function FindingsPanel({ state }) {
           description: f.description || f.issue || 'No description provided.',
           file: f.file || 'unknown',
           line: f.line || null,
-          status: f.remediation_mode === 'manual_review' ? (['high', 'critical', 'unrated'].includes(normalizeSeverity(f.severity)) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Identified', f),
+          status: f.remediation_mode === 'manual_review' ? (requiresManualReview(f) ? 'Needs Review' : 'Advisory') : resolveStatus(id, 'Identified', f),
           evidence: f.evidence || '',
           remediation: f.remediation_reason || f.remediation || f.suggested_fix || ''
         })

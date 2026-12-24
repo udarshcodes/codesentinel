@@ -1,6 +1,43 @@
 from models.pipeline_state import PipelineState
 from agents.static_analysis import agent_static_analysis
 import os
+from tools.pipeline_outcome import requires_manual_review
+
+
+def _manual_security_diagnostics(state, residuals):
+    """Disappearance from a scanner is not approval for a manual-only finding."""
+    from tools.finding_identity import _finding_identity
+
+    result = []
+    for issue in state.get("investigated_issues", []):
+        finding = issue.get("original_finding") or {}
+        if not requires_manual_review(issue) or str(issue.get("category") or finding.get("category") or "").lower() != "security":
+            continue
+        file = finding.get("file") or (issue.get("affected_files") or [""])[0]
+        identity = _finding_identity(finding)
+        def same_evidence(residual):
+            if not file or residual.get("file") != file:
+                return False
+            symbol = finding.get("symbol")
+            if symbol and residual.get("symbol"):
+                if symbol != residual["symbol"]:
+                    return False
+            elif finding.get("line") != residual.get("line"):
+                return False
+            other = _finding_identity(residual)
+            return (bool(finding.get("rule") and finding["rule"] == residual.get("rule")) or
+                    bool(identity and other and identity[0] == other[0]) or
+                    bool(finding.get("issue") and finding["issue"] == residual.get("issue")))
+
+        if any(same_evidence(residual) for residual in residuals):
+            continue  # Already visible as a concrete residual finding.
+        result.append({
+            "kind": "manual_review", "file": file, "line": finding.get("line"),
+            "tool": finding.get("tool"), "severity": issue.get("severity") or finding.get("severity"),
+            "issue": str(issue.get("description") or finding.get("issue") or "Security finding") +
+                     " — requires human review; absence from a scan does not verify this finding.",
+        })
+    return result
 
 
 async def agent_security_verifier(state: PipelineState):
@@ -27,7 +64,8 @@ async def agent_security_verifier(state: PipelineState):
     }
 
     if not modified_files:
-        return {"security_verified": True, "security_retry_context": [], "security_retryable": False,
+        manual = _manual_security_diagnostics(state, [])
+        return {"security_verified": not manual, "security_retry_context": manual, "security_retryable": False,
                 "security_retry_issue_ids": [], "security_infrastructure_error": False}
 
     # Re-run full static analysis to get all findings
@@ -89,6 +127,7 @@ async def agent_security_verifier(state: PipelineState):
             # still residual evidence. Do not allow an unrelated fix to hide it.
             still_vulnerable.append(finding)
 
+    still_vulnerable.extend(_manual_security_diagnostics(state, still_vulnerable))
     if still_vulnerable or infrastructure_error:
         # Retry only an eligible, concrete issue (same rule and path, or
         # same package). Unplanned or ambiguous residuals remain for review.
@@ -98,9 +137,12 @@ async def agent_security_verifier(state: PipelineState):
         retry_ids = []
         for issue in state.get("investigated_issues", []):
             original = issue.get("original_finding", {})
-            if issue.get("id") not in eligible or issue.get("id") in state.get("unresolvable_fixes", []):
+            if (issue.get("remediation_mode") == "manual_review" or issue.get("id") not in eligible
+                    or issue.get("id") in state.get("unresolvable_fixes", [])):
                 continue
             for residual in still_vulnerable:
+                if residual.get("kind") == "manual_review":
+                    continue  # No automatic retry can grant human approval.
                 same_path = original.get("file") == residual.get("file") and bool(original.get("file"))
                 original_symbol = (original.get("test_evidence") or {}).get("symbol") or original.get("symbol")
                 residual_symbol = residual.get("symbol")
