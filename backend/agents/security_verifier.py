@@ -37,7 +37,12 @@ async def agent_security_verifier(state: PipelineState):
     if repo_local_path and os.path.isdir(repo_local_path):
         new_analysis_state["dependency_graph"] = build_knowledge_graph(repo_local_path).to_dict()
     new_analysis_result = await agent_static_analysis(new_analysis_state)
-    new_findings = new_analysis_result.get("static_findings", [])
+    from tools.finding_identity import _group_findings, _finding_identity
+    from tools.test_evidence import anchor_finding_symbols
+    # Same deduplication as initial investigation; retain the contributing
+    # scanner records but do not count one credential twice.
+    grouped, _ = _group_findings(anchor_finding_symbols(repo_local_path, new_analysis_result.get("static_findings", [])))
+    new_findings = list(grouped.values())
     
     # Incomplete coverage must fail closed, but cannot be repaired by an
     # application-code retry without actionable source evidence.
@@ -87,7 +92,6 @@ async def agent_security_verifier(state: PipelineState):
     if still_vulnerable or infrastructure_error:
         # Retry only an eligible, concrete issue (same rule and path, or
         # same package). Unplanned or ambiguous residuals remain for review.
-        from agents.bug_investigator import _finding_identity
         eligible = {p.get("issue_id") for p in state.get("repair_plan", [])
                     if p.get("status") != "rejected" and
                     (p.get("risk_level") != "high-risk" or p.get("status") == "approved")}
@@ -98,14 +102,26 @@ async def agent_security_verifier(state: PipelineState):
                 continue
             for residual in still_vulnerable:
                 same_path = original.get("file") == residual.get("file") and bool(original.get("file"))
+                original_symbol = (original.get("test_evidence") or {}).get("symbol") or original.get("symbol")
+                residual_symbol = residual.get("symbol")
+                same_symbol = bool(original_symbol and original_symbol == residual_symbol)
+                compatible_symbol = not (original_symbol and residual_symbol) or same_symbol
                 same_rule = original.get("rule") and original.get("rule") == residual.get("rule")
                 same_package = original.get("package") and original.get("package") == residual.get("package")
                 original_identity = _finding_identity(original)
                 residual_identity = _finding_identity(residual)
                 same_family = (original_identity and residual_identity and original_identity[0] == residual_identity[0]
-                               and original_identity[0] in {"dynamic-eval", "shell-execution"})
+                               and original_identity[0] in {"dynamic-eval", "shell-execution", "redos"})
                 same_cycle = original_identity and original_identity == residual_identity and original_identity[0] == "circular-import"
-                if (same_path and (same_rule or same_family or original.get("issue") == residual.get("issue"))) or same_package or same_cycle:
+                # Shell execution can become a different unsafe subprocess
+                # call after a patch. Retry the original repair only when the
+                # new diagnostic is in the same implementation symbol.
+                unsafe_subprocess_replacement = (original_identity and original_identity[0] == "shell-execution"
+                                                and residual.get("tool") == "bandit"
+                                                and residual.get("rule") in {"B603", "B607"}
+                                                and same_symbol)
+                same_description = bool(original.get("issue") and original.get("issue") == residual.get("issue"))
+                if (same_path and compatible_symbol and (same_rule or same_family or same_description or unsafe_subprocess_replacement)) or same_package or same_cycle:
                     retry_ids.append(issue["id"])
                     break
         return {

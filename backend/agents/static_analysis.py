@@ -101,7 +101,8 @@ async def agent_static_analysis(state: PipelineState):
                     findings.append(
                         {
                             "file": file_path,
-                            "issue": hit.get("issue_text", "Bandit issue"),
+                            "issue": ("Possible hardcoded password (value redacted)." if hit.get("test_id") in {"B105", "B106", "B107"}
+                                      else hit.get("issue_text", "Bandit issue")),
                             "rule": hit.get("test_id", ""),
                             "tool": "bandit",
                             "severity": hit.get("issue_severity", "MEDIUM"),
@@ -563,36 +564,27 @@ async def agent_static_analysis(state: PipelineState):
                 except Exception:
                     pass
 
-    # 10b. ReDoS (Regular Expression Denial of Service) Detection
-    _REDOS_PATTERNS = [
-        re.compile(r"\([^)]*\+\)\+"),
-        re.compile(r"\([^)]*\*\)\*"),
-        re.compile(r"\([^)]*\+\)\*"),
-        re.compile(r"\([^)]*\*\)\+"),
-    ]
+    # 10b. ReDoS: Python reports actual literal re calls rather than
+    # matching comments/docstrings. Other languages retain a review heuristic.
+    from tools.regex_evidence import python_redos_lines
+    nested_quantifier = re.compile(r"\([^)]*[+*]\)[+*]")
     for root, dirs, files, _ in safe_walk(repo_local_path):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
         for file in files:
             if file.endswith((".js", ".ts", ".jsx", ".tsx", ".py")):
-                file_path = os.path.join(root, file)
+                rel_path = os.path.relpath(os.path.join(root, file), repo_local_path).replace("\\", "/")
                 try:
-                    lines = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000).splitlines(True)
-                    for i, line in enumerate(lines):
-                        if any(pat.search(line) for pat in _REDOS_PATTERNS):
-                            rel_path = os.path.relpath(
-                                file_path, repo_local_path
-                            ).replace("\\", "/")
-                            findings.append(
-                                {
-                                    "file": rel_path,
-                                    "issue": "Potential ReDoS (Regular Expression Denial of Service) vulnerability: Nested quantifiers found in regex.",
-                                    "tool": "redos_checker",
-                                    "severity": "HIGH",
-                                    "line": i + 1,
-                                    "category": "security",
-                                }
-                            )
-                except Exception:
+                    source = safe_read_text(repo_local_path, rel_path, encoding="utf-8", errors="ignore", max_bytes=500000)
+                    confirmed, uncertain = python_redos_lines(source) if file.endswith(".py") else (
+                        [], [i for i, line in enumerate(source.splitlines(), 1) if nested_quantifier.search(line)])
+                    for line in confirmed + uncertain:
+                        findings.append({
+                            "file": rel_path, "issue": "Potential ReDoS: nested quantifiers found in regex.",
+                            "tool": "redos_checker", "rule": "nested-quantifiers", "severity": "HIGH",
+                            "line": line, "category": "security",
+                            **({"remediation_mode": "manual_review"} if line in uncertain else {}),
+                        })
+                except (OSError, ValueError):
                     pass
 
     # 11. Circular Dependency Detection (from repo_mapper's knowledge graph — avoids redundant rebuild)
@@ -1491,9 +1483,7 @@ async def agent_static_analysis(state: PipelineState):
     deduped_findings = []
     seen = set()
     for f in findings:
-        key = f"{f['file']}:{f['line']}:{f['tool']}"
-        if f["file"].endswith(".css") and f["tool"] in {"css_quality_checker", "dead_code_detector"}:
-            key += ":" + f["issue"]
+        key = (f["file"], f["line"], f["tool"], f.get("rule") or f.get("issue"))
         if key not in seen:
             seen.add(key)
             deduped_findings.append(f)

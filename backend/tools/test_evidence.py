@@ -106,6 +106,7 @@ def enrich_findings(repo, findings, logs, suite="Python"):
     """Attach test evidence to scanner findings, or add a new functional finding."""
     updated = [dict(finding) for finding in findings]
     for target in suite_failure_targets(repo, logs, suite):
+        target = {**target, "suite": suite}
         existing = [finding for finding in updated if finding.get("file") == target["file"] and
                     isinstance(finding.get("line"), int) and target["line"] <= finding["line"] <= target["end_line"] and
                     finding.get("remediation_mode") != "manual_review" and finding.get("tool") not in

@@ -230,3 +230,26 @@ def repository_allows_cycle_deferral(repo, path, source, cycle_files):
                    for n in ast.walk(tree)):
                 return False
     return True
+
+
+def introduces_legacy_ast_api(path, before, after):
+    """Reject new legacy literal-node references alongside modern ast.Constant.
+
+    Existing compatibility code is unaffected. An AI repair should not introduce
+    deprecated compatibility branches when it already uses the modern AST API.
+    """
+    if not path.endswith(".py"):
+        return False
+    from collections import Counter
+    try:
+        def references(source):
+            tree = ast.parse(source)
+            aliases = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.Import)
+                       for a in n.names if a.name == "ast"}
+            return Counter(n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+                           and isinstance(n.value, ast.Name) and n.value.id in aliases)
+        original, updated = references(before), references(after)
+        return bool(updated["Constant"] and any(updated[name] > original[name]
+                    for name in ("Num", "Str", "Bytes", "NameConstant", "Ellipsis")))
+    except SyntaxError:
+        return False

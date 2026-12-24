@@ -6,7 +6,7 @@ def has_unresolved_advisories(state):
     planned = {str(f['issue_id']) for f in state.get('repair_plan', []) if 'issue_id' in f}
     applied = {str(p.get('patch_id')) for p in state.get('patches', []) if isinstance(p, dict) and p.get('applied')}
     return bool(state.get('uninvestigated_findings') or state.get('unplanned_issue_ids') or (planned - applied)) or any(issue.get('remediation_mode') == 'manual_review' and
-               str(issue.get('severity', '')).lower() in {'high', 'critical'}
+               (issue.get('review_required') or str(issue.get('severity', '')).lower() in {'high', 'critical'})
                for issue in state.get('investigated_issues', []))
 
 

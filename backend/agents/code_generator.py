@@ -9,6 +9,7 @@ from tools.prompt_cache import CODE_GENERATOR_SYSTEM
 from tools.context_pruner import extract_function_context
 from tools.safe_repo import safe_path_exists
 from tools.safe_path import open_safe
+from tools.remediations import introduces_legacy_ast_api
 
 
 def _smart_truncate(file_content: str, issue: dict, target_file: str) -> str:
@@ -91,6 +92,8 @@ async def agent_code_generator(state: PipelineState):
         issue_id = plan.get("issue_id")
         if security_retry_context and issue_id in state.get("unresolvable_fixes", []):
             continue
+        if security_retry_context and "security_retry_issue_ids" in state and issue_id not in failed_issue_ids:
+            continue  # Do not retry unrelated historical rejections during security repair.
 
         # Check if already patched successfully in previous attempts
         existing_patch = next(
@@ -171,7 +174,7 @@ Attempt Count: {touched.get("attempt_count")}
         prompt = f"""{CODE_GENERATOR_SYSTEM}
 
 Issue to fix: {plan.get("proposed_action") or plan.get("action") or plan.get("issue_summary")}
-Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Do not substitute one dynamic code execution mechanism for another. Do not edit, delete, skip or weaken tests to obtain a pass.
+Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
 Original Issue Context: {json.dumps(issue)}
 When test evidence includes a supplied clock, database, mock or other dependency, use that existing object's API exactly as shown in the test. Never replace it with a global API or invent a new query signature.
 {failure_context}
@@ -198,6 +201,9 @@ Current file content:
                 finding.get('ecosystem') in {'npm', 'PyPI'} and finding.get('recommended_version'))
             if deterministic and not fixed_content and existing_patch and existing_patch.get('applied'):
                 continue
+            if finding.get("tool") == "redos_checker" and target_file.endswith(".py") and not fixed_content:
+                from tools.regex_evidence import simple_redos_patch
+                fixed_content = simple_redos_patch(file_content, finding.get("symbol"), finding.get("line"))
             if cycle_files and not fixed_content:
                 from tools.remediations import deferred_cycle_import_patch, repository_allows_cycle_deferral
                 proposal = deferred_cycle_import_patch(file_content, target_file, cycle_files)
@@ -246,6 +252,8 @@ Current file content:
                         rejection = "Rejected comment/format-only repair: no AST change or CSS behavior change."
                     elif introduces_dynamic_execution_replacement(target_file, file_content, new_content):
                         rejection = "Rejected eval repair introducing another dynamic code execution mechanism."
+                    elif introduces_legacy_ast_api(target_file, file_content, new_content):
+                        rejection = "Rejected newly introduced deprecated AST literal classes; use ast.Constant and .value."
                     if rejection:
                         # Keep rejected proposals out of the replay journal.
                         with open_safe(repo_local_path, target_file, "w", encoding="utf-8") as original:
