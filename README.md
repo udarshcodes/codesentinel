@@ -32,7 +32,7 @@ Today's modern CI/CD pipelines are exceptional at finding problems and almost us
 
 **CodeSentinel** is an AI-driven repository analysis and remediation pipeline that combines deterministic scanning, repository-wide context, and nine specialized LangGraph agent nodes. It investigates findings, plans repairs, applies patches, runs available builds and tests inside isolated containers, rechecks security, and proposes GitHub pull requests for human review.
 
-CodeSentinel distinguishes successful execution from verified remediation: unsupported or unsafe fixes, failed scans, missing test evidence, unresolved high-severity advisories, and failed PR creation can lead to `NEEDS_REVIEW`. Material changes with incomplete verification may be submitted as draft PRs; clean repositories or runs without valid patches do not require a PR. High-risk repairs require approval. Nothing is automatically merged.
+CodeSentinel distinguishes successful execution from verified remediation: unsupported or unsafe fixes, failed scans, missing test evidence, unresolved findings, and failed PR creation can lead to `NEEDS_REVIEW`. Repairs are constrained to the authorized finding scope; known manual-review findings are protected from unrelated automatic edits, and a manual security finding is not considered resolved just because a later scan no longer reports it. Material changes with incomplete verification may be submitted as draft PRs; clean repositories or runs without valid patches do not require a PR. High-risk repairs require approval. Nothing is automatically merged.
 
 **Key Feature:** Multi-Repository wildcard execution can discover active repositories for a GitHub organization or user (e.g., `github.com/org/*`). Each repository receives its own task and viewer credential; a request exceeding 10 discovered repositories is rejected. For more details, see [PRODUCT.md](./PRODUCT.md).
 
@@ -73,9 +73,9 @@ The API manages durable jobs and dispatches ephemeral GitHub Actions workers; wo
 
 ### Tooling
 
-- **SAST Runners & Analyzers:** Semgrep, Bandit, Flake8, Pylint, project-aware ESLint, Go Vet, Cargo Clippy and opt-in SonarQube. Custom checks cover N+1 patterns, resource leaks, ReDoS, duplicate code, circular dependencies, long methods, conservative dead-code detection, parsed CSS quality checks, HTML quality, hardcoded secrets and symlinks. CSS unused-class findings are limited to statically analyzable HTML; dynamic frameworks and incomplete coverage disable that heuristic. Coverage depends on language, tooling and project configuration; failed or unavailable scans are reported rather than treated as clean.
+- **SAST Runners & Analyzers:** Semgrep, Bandit, Flake8, Pylint, project-aware ESLint, Go Vet, Cargo Clippy and opt-in SonarQube. Custom checks cover N+1 patterns, resource leaks, evidence-gated ReDoS, duplicate code, circular dependencies, long methods, conservative dead-code detection, parsed CSS quality checks, HTML quality, hardcoded secrets and literal credential fallbacks. CSS unused-class findings are limited to statically analyzable HTML; dynamic frameworks and incomplete coverage disable that heuristic. Coverage depends on language, tooling and project configuration; failed or unavailable scans are reported rather than treated as clean.
 - **Dependency & Registry Checks:** OSV.dev advisory queries and registry lookups across npm, PyPI, Maven Central, Go Proxy and Crates.io; npm lockfile-aware version resolution, Python pyproject/requirements parsing, and compatibility-checked upgrade candidates. Unsupported upgrades remain advisory-only.
-- **Dependency Repair & Validation:** Read-only baseline test runs for detected Python, Node.js, Go and Rust projects can map unambiguous failures to local implementation symbols before planning. Validation runs applicable builds and suites in the sandbox, records per-suite results, and distinguishes code failures, missing evidence and infrastructure failures. Deterministic supported repairs, npm and uv lockfile synchronization, transactional rollback on dependency failures, trusted runtime preparation and restricted registry dependency resolution support repair execution.
+- **Dependency Repair & Validation:** Read-only baseline tests for detected Python, Node.js, Go and Rust projects can map unambiguous failures to local implementation symbols; test code and inline test contracts are protected during repair. Test-backed Python batch repairs use an existing project API instead of guessing an ORM or adding imports, and new Python imports must be supported by the repository or declared dependencies. Validation records each suite and separates test/code failures, dependency-resolution failures, infrastructure failures, and missing evidence. When the applied workspace passes but some repairs remain unresolved, the pipeline can still run security verification and send material changes for review. Repairs invalidate prior security evidence so stale scan results cannot verify new edits.
 - **PyGithub & Git:** Permission checks, fork/branch management and draft/regular PR creation using a separate trusted workspace; reapply patch text, verify base commit, changed files and required lockfiles before pushing.
 - **Pure Python Patch Engine:** Contextual Search/Replace with path checks and structured patch validation; rejects unsafe, ambiguous or invalid changes rather than guaranteeing a successful patch.
 - **LLM & Context:** Groq routing across GPT-OSS-20B, GPT-OSS-120B and Qwen 3.6 27B, shared database-backed key budgets, AST import graph, context pruning, prompt/response caching and verified-fix retrieval.
@@ -126,7 +126,7 @@ graph TD
 - Groq API credentials and a publicly reachable API callback URL for hosted GitHub Actions workers.
 
 **Required Tools Installation:**
-Install Docker and Git on a machine that runs the worker. The worker workflow pulls the pinned sandbox image from GitHub Container Registry; the image includes Python, Node.js, Go, Rust, Java, Maven, Gradle and scanners. Local API/frontend development does not require installing repository scanners directly on the API host. For local sandbox work, use the image and verification workflow in [sandbox/](./sandbox/).
+Install Docker and Git on a machine that runs the worker. The worker workflow pulls the pinned sandbox image from GitHub Container Registry; the image includes Python, Node.js, Go, Rust with Cargo and Clippy, Java, Maven, Gradle and scanners. Local API/frontend development does not require installing repository scanners directly on the API host. For local sandbox work, use the image and verification workflow in [sandbox/](./sandbox/).
 
 ### 2. Clone & Backend Setup
 
@@ -220,7 +220,7 @@ npm run dev
 
 Navigate to `http://localhost:5173` to use the app. Running these two processes starts the control plane and interface, not a local LangGraph worker. Full analysis requires the configured GitHub Actions worker and a callback URL reachable from it. The API-hosted `/admin` requires its bundled build; during local development use the frontend's `/admin` route.
 
-Run checks from the repository root with the backend virtual environment active: `python -m pytest backend/tests -q` (sandbox integration requires Docker and the configured image). For the frontend: `cd frontend && npm test && npm run lint && npm run build`. The repository contains 122 backend test modules and 13 frontend test files; CI also includes sandbox verification and production smoke/diagnostics workflows.
+Run checks from the repository root with the backend virtual environment active: `python -m pytest backend/tests -q` (sandbox integration requires Docker and the configured image). For the frontend: `cd frontend && npm test && npm run lint && npm run build`. The repository contains 126 backend test modules and 13 frontend test files; CI also includes sandbox verification and production smoke/diagnostics workflows.
 
 ---
 
@@ -314,7 +314,7 @@ codesentinel/
 │   │   └── pr_author.py         # Trusted Git workspace, material diffs and regular/draft PRs
 │   ├── models/
 │   │   └── pipeline_state.py    # Strictly typed state schema
-│   ├── tests/                   # 122 backend test modules (unit, regression and integration)
+│   ├── tests/                   # 126 backend test modules (unit, regression and integration)
 │   ├── tools/
 │   │   ├── llm_router.py        # Multi-tier LLM routing with token budgets
 │   │   ├── key_dispatcher.py    # Round-robin API key rotation with daily budgets
@@ -329,6 +329,12 @@ codesentinel/
 │   │   ├── sandbox_runner.py    # Docker sandbox execution engine
 │   │   ├── test_evidence.py     # Read-only baseline suites and symbol-grounded failure evidence
 │   │   ├── css_analysis.py      # Parsed, conservative CSS quality checks
+│   │   ├── credential_evidence.py # Literal secret and password fallback checks
+│   │   ├── finding_identity.py  # Stable scanner identity and deduplication
+│   │   ├── python_batch_evidence.py # Test-backed Python batch loading repairs
+│   │   ├── python_import_guard.py # Rejects unsupported new Python imports
+│   │   ├── repair_scope.py      # Protects manual-review and unapproved repair scopes
+│   │   ├── regex_evidence.py    # Evidence-gated literal Python regex checks and repairs
 │   │   ├── confidence_calc.py   # Unified 4-part confidence score engine
 │   │   ├── knowledge_graph.py   # AST import dependency graph & circular cycle detector
 │   │   ├── context_cache.py     # In-memory LRU session cache for repo context
