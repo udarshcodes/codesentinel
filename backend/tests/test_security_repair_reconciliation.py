@@ -28,8 +28,13 @@ pattern = "(c+)+"
     assert python_redos_lines(updated) == ([6], [7])
     import ast
     import re
-    pattern = next(node.args[0].value for node in ast.walk(ast.parse(updated))
-                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "fullmatch")
+    matches = next(node for node in ast.parse(updated).body
+                   if isinstance(node, ast.FunctionDef) and node.name == "matches")
+    calls = [node for node in ast.walk(matches) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr == "fullmatch"]
+    assert len(calls) == 1
+    pattern = calls[0].args[0].value
+    assert pattern == "(a+)"
     for value in ("", "a", "aa", "ab", "abc", "a\n", "A"):
         assert bool(re.fullmatch(pattern, value)) == bool(re.fullmatch(r"(a+)+", value))
     assert 'return re.fullmatch(r"(b+)+", text)' in updated
