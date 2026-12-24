@@ -32,6 +32,6 @@ def pipeline_outcome(state):
 def invalidated_security_evidence():
     """Security evidence belongs to the workspace revision that was scanned."""
     return {"security_verified": False, "security_retry_context": [],
-            "security_retry_issue_ids": [], "security_retryable": False,
+            "security_retry_issue_ids": [], "scan_cleared_issue_ids": [], "security_retryable": False,
             "security_infrastructure_error": False,
             "security_verification_pending": True}

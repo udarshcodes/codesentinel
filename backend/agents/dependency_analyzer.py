@@ -512,7 +512,13 @@ async def agent_dependency_analyzer(state: PipelineState):
     if osv_failed:
         raise RuntimeError("OSV vulnerability scanning failed or was unavailable (Failing closed).")
 
-    return {"dependency_findings": findings, "osv_failed": osv_failed}
+    result = {"dependency_findings": findings, "osv_failed": osv_failed}
+    if state.get("_collect_scan_coverage") is True:
+        result["clean_dependency_pins"] = [
+            (dep.get("file"), dep["ecosystem"], dep["name"], dep["version"])
+            for dep in dependencies if dependency_key(dep) in cves_map and not cves_map[dependency_key(dep)]
+        ]
+    return result
 
 
 def resolved_npm_version(name, declared, manifest, lock, section):

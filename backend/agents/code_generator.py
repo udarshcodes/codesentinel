@@ -10,6 +10,8 @@ from tools.context_pruner import extract_function_context
 from tools.safe_repo import safe_path_exists
 from tools.safe_path import open_safe
 from tools.remediations import introduces_legacy_ast_api
+from tools.contract_repairs import (native_echo_patch, js_contract_patch, introduces_destructive_dom_clear,
+                                    introduces_scanner_suppression)
 from tools.repair_scope import apply_scoped_patch, repair_scope_guard
 
 
@@ -181,7 +183,7 @@ Attempt Count: {touched.get("attempt_count")}
         prompt = f"""{CODE_GENERATOR_SYSTEM}
 
 Issue to fix: {plan.get("proposed_action") or plan.get("action") or plan.get("issue_summary")}
-Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; never introduce third-party imports without existing dependency or source evidence. For query optimization prefer the existing batch/eager-loading API proven by the test contract; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
+Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; never introduce third-party imports without existing dependency or source evidence. For query optimization prefer the existing batch/eager-loading API proven by the test contract; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Preserve numeric precision unless the contract explicitly requires rounding. For arithmetic parsers validate the entire input, support unary signs, and reject malformed expressions rather than silently ignoring tokens. For literal DOM rendering use textContent alone: assigning innerHTML afterward can erase the rendered text. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
 {protected_scope_note}
 Original Issue Context: {json.dumps(issue)}
 When test evidence includes a supplied clock, database, mock or other dependency, use that existing object's API exactly as shown in the test. Never replace it with a global API or invent a new query signature.
@@ -199,6 +201,10 @@ Current file content:
             from tools.remediations import request_timeout_patch, npm_dependency_patch, python_dependency_patch, deferred_effect_state_patch
             finding = issue.get("original_finding", {})
             fixed_content = request_timeout_patch(file_content, finding.get("line")) if finding.get("rule") == "B113" else None
+            if not fixed_content and target_file.endswith(".py"):
+                fixed_content = native_echo_patch(file_content, finding)
+            if not fixed_content and target_file.endswith((".js", ".mjs", ".cjs")):
+                fixed_content = js_contract_patch(file_content, finding)
             if not fixed_content and finding.get("tool") == "ast_perf_checker":
                 from tools.python_batch_evidence import batch_loading_patch
                 fixed_content = batch_loading_patch(file_content, finding)
@@ -263,6 +269,10 @@ Current file content:
                         rejection = "Rejected comment/format-only repair: no AST change or CSS behavior change."
                     elif introduces_dynamic_execution_replacement(target_file, file_content, new_content):
                         rejection = "Rejected eval repair introducing another dynamic code execution mechanism."
+                    elif introduces_scanner_suppression(file_content, new_content):
+                        rejection = "Rejected newly introduced scanner suppression directive."
+                    elif introduces_destructive_dom_clear(target_file, file_content, new_content):
+                        rejection = "Rejected DOM repair that clears textContent immediately after setting it."
                     elif introduces_legacy_ast_api(target_file, file_content, new_content):
                         rejection = "Rejected newly introduced deprecated AST literal classes; use ast.Constant and .value."
                     if rejection:

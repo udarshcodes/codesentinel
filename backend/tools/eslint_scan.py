@@ -19,7 +19,7 @@ def scanner_path(path, repo, project=""):
     return path
 
 
-def scan_eslint_projects(repo, runner):
+def scan_eslint_projects(repo, runner, coverage=None):
     findings, notes, failed = [], [], False
     for relative in ("", "frontend", "backend"):
         project = os.path.join(repo, relative)
@@ -50,7 +50,11 @@ def scan_eslint_projects(repo, runner):
             if not isinstance(data, list):
                 raise ValueError("ESLint returned an invalid report.")
             for file in data:
-                for msg in file.get("messages", []):
+                messages = file.get("messages", [])
+                # Ignored files yield rule-less warnings instead of a real lint report.
+                if coverage is not None and not any(msg.get("fatal") or not msg.get("ruleId") for msg in messages):
+                    coverage.setdefault("eslint", set()).add(scanner_path(file["filePath"], repo, relative))
+                for msg in messages:
                     if msg.get("fatal"):
                         failed = True
                     findings.append({"file": scanner_path(file.get("filePath", ""), repo, relative),

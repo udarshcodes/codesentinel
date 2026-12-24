@@ -261,3 +261,24 @@ it('does not display residual evidence from a previous security scan when valida
   expect(screen.queryByText('Stale finding from previous patch')).toBeNull();
   expect(screen.getByText('Completed with Review Required')).toBeTruthy();
 });
+
+it('shows scan-cleared findings independently of unresolved security and refuses stale or non-material evidence', () => {
+  const state = {
+    status: 'NEEDS_REVIEW', security_verified: false, material_files: ['a.py'],
+    scan_cleared_issue_ids: [1, 3],
+    investigated_issues: [
+      {id: 1, description: 'Cleared scanner finding', severity: 'high', original_finding: {file: 'a.py', category: 'security'}},
+      {id: 2, description: 'Residual scanner finding', severity: 'high', original_finding: {file: 'a.py', category: 'security'}},
+      {id: 3, description: 'Non-material patch', severity: 'high', original_finding: {file: 'b.py', category: 'security'}}
+    ],
+    patches: [1, 2, 3].map(patch_id => ({patch_id, applied: true})),
+    validation_results: [{passed: true, tests_executed: true}]
+  };
+  const {rerender} = render(<FindingsPanel state={state} />);
+  fireEvent.change(screen.getByRole('combobox', {name: 'Filter status'}), {target: {value: 'scan cleared'}});
+  expect(screen.getByText('Cleared scanner finding')).toBeTruthy();
+  expect(screen.queryByText('Residual scanner finding')).toBeNull();
+  expect(screen.queryByText('Non-material patch')).toBeNull();
+  rerender(<FindingsPanel state={{...state, security_verification_pending: true}} />);
+  expect(screen.queryByText('Cleared scanner finding')).toBeNull();
+});

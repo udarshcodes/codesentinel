@@ -26,6 +26,13 @@ async def agent_static_analysis(state: PipelineState):
     findings = []
     scanners_failed = False
     scanner_failures = []
+    coverage = {}
+    collect_coverage = state.get("_collect_scan_coverage") is True
+
+    def covered(tool, path, source=None):
+        # A truncated heuristic read is not evidence that a finding disappeared.
+        if collect_coverage and path and (source is None or len(source) < 500000 and "\ufffd" not in source):
+            coverage.setdefault(tool, set()).add(path)
 
     def record_failure(tool, diagnostic):
         detail = str(diagnostic or "No scanner report was returned.")[:2000]
@@ -57,6 +64,8 @@ async def agent_static_analysis(state: PipelineState):
             if data.get("errors"):
                 scanners_failed = True
                 record_failure("Semgrep", json.dumps(data["errors"]))
+            for path in data.get("paths", {}).get("scanned", []):
+                covered("semgrep", scanner_path(path, repo_local_path))
             for hit in data.get("results", []):
                 findings.append(
                     {
@@ -90,6 +99,12 @@ async def agent_static_analysis(state: PipelineState):
                 record_failure('Bandit', result.get('stderr') or result.get('status'))
             elif result.get("stdout"):
                 data = json.loads(result["stdout"])
+                if data.get("errors"):
+                    scanners_failed = True
+                    record_failure("Bandit", "One or more files could not be scanned.")
+                for path in data.get("metrics", {}):
+                    if path != "_totals":
+                        covered("bandit", scanner_path(path, repo_local_path))
                 for hit in data.get("results", []):
                     file_path = hit.get("filename", "")
                     file_path = scanner_path(file_path, repo_local_path)
@@ -116,7 +131,7 @@ async def agent_static_analysis(state: PipelineState):
             record_failure('Bandit', str(e))
 
     # Use project tooling/configuration, not an incompatible global ESLint.
-    eslint_findings, eslint_notes, eslint_failed = scan_eslint_projects(repo_local_path, run_sandboxed_subprocess)
+    eslint_findings, eslint_notes, eslint_failed = scan_eslint_projects(repo_local_path, run_sandboxed_subprocess, coverage=coverage if collect_coverage else None)
     findings.extend(eslint_findings)
     scanner_notes.extend(eslint_notes)
     scanners_failed = scanners_failed or eslint_failed
@@ -389,6 +404,7 @@ async def agent_static_analysis(state: PipelineState):
                 try:
                     source = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000)
                     tree = ast.parse(source, filename=file)
+                    covered("ast_perf_checker", os.path.relpath(file_path, repo_local_path).replace(os.sep, "/"), source)
 
                     # Quick check: skip files with no ORM indicators
                     has_orm_indicators = any(
@@ -475,6 +491,7 @@ async def agent_static_analysis(state: PipelineState):
                 try:
                     lines = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000).splitlines(True)
 
+                    covered("js_perf_checker", os.path.relpath(file_path, repo_local_path).replace(os.sep, "/"), "".join(lines))
                     in_loop = False
                     brace_count = 0
 
@@ -515,6 +532,7 @@ async def agent_static_analysis(state: PipelineState):
                 try:
                     source = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000)
                     tree = ast.parse(source, filename=file)
+                    covered("memory_leak_checker", os.path.relpath(file_path, repo_local_path).replace(os.sep, "/"), source)
                     for node in ast.walk(tree):
                         if isinstance(node, ast.Assign):
                             # Look for: var = open(...)  (not inside a with block)
@@ -560,6 +578,7 @@ async def agent_static_analysis(state: PipelineState):
                 file_path = os.path.join(root, file)
                 try:
                     content = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000)
+                    covered("memory_leak_checker", os.path.relpath(file_path, repo_local_path).replace(os.sep, "/"), content)
                     for add_call, remove_call in _LEAK_PAIRS:
                         if add_call in content and remove_call not in content:
                             # Find the line number of the first occurrence
@@ -595,6 +614,12 @@ async def agent_static_analysis(state: PipelineState):
                     source = safe_read_text(repo_local_path, rel_path, encoding="utf-8", errors="ignore", max_bytes=500000)
                     confirmed, uncertain = python_redos_lines(source) if file.endswith(".py") else (
                         [], [i for i, line in enumerate(source.splitlines(), 1) if nested_quantifier.search(line)])
+                    if file.endswith(".py") and collect_coverage:
+                        try:
+                            ast.parse(source)
+                            covered("redos_checker", rel_path, source)
+                        except SyntaxError:
+                            pass
                     for line in confirmed + uncertain:
                         findings.append({
                             "file": rel_path, "issue": "Potential ReDoS: nested quantifiers found in regex.",
@@ -731,6 +756,7 @@ async def agent_static_analysis(state: PipelineState):
                     rel_path = os.path.relpath(file_path, repo_local_path).replace(
                         "\\", "/"
                     )
+                    covered("memory_leak_checker", os.path.relpath(file_path, repo_local_path).replace(os.sep, "/"), content)
                     has_try_with = "try (" in content or "try(" in content
                     for match in _JAVA_CLOSEABLE_PATTERN.finditer(content):
                         match_line = content[: match.start()].count("\n") + 1
@@ -1518,7 +1544,7 @@ async def agent_static_analysis(state: PipelineState):
             seen.add(key)
             deduped_findings.append(f)
 
-    return {"static_findings": deduped_findings, "scanners_failed": scanners_failed, "scanner_notes": scanner_notes, "scanner_failures": scanner_failures}
+    return {"static_findings": deduped_findings, "scanners_failed": scanners_failed, "scanner_notes": scanner_notes, "scanner_failures": scanner_failures, "scan_file_coverage": {tool: sorted(paths) for tool, paths in coverage.items()}}
 
 
 def _is_inside_with(tree, target_lineno: int) -> bool:
