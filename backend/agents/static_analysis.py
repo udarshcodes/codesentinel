@@ -10,6 +10,7 @@ from models.pipeline_state import PipelineState
 from tools.sandbox_runner import run_sandboxed_subprocess
 from tools.safe_repo import safe_walk, safe_read_text, safe_path_exists
 from tools.eslint_scan import scanner_path, scan_eslint_projects
+from tools.go_scan_evidence import vetted_go_files
 from tools.css_analysis import analyze_css, css_dead_class_check_available
 
 
@@ -306,6 +307,12 @@ async def agent_static_analysis(state: PipelineState):
                     "line": int(line_no), "category": "quality",
                 })
             findings.extend(diagnostics)
+            if collect_coverage and result.get("status") == "SUCCESS":
+                listing = run_sandboxed_subprocess(
+                    ["go", "list", "-json", "./..."], cwd=gmdir, timeout=120,
+                )
+                for path in vetted_go_files(repo_local_path, gmdir, result, listing):
+                    covered("go_vet", path)
             reported_findings = result.get("status") == "FAILED" and result.get("returncode") == 1 and diagnostics and not unparsed
             if not reported_findings and (_scanner_execution_failed(result) or result.get("status") == "FAILED"):
                 scanners_failed = True
@@ -1278,7 +1285,7 @@ async def agent_static_analysis(state: PipelineState):
             fpath = os.path.join(root_dir, fname)
             rel_path = os.path.relpath(fpath, repo_local_path).replace("\\", "/")
             try:
-                content = safe_read_text(repo_local_path, os.path.relpath(fpath, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000)
+                content = safe_read_text(repo_local_path, os.path.relpath(fpath, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='strict', max_bytes=500000)
                 lines = content.splitlines()
                 for i, line in enumerate(lines):
                     for pattern, desc in _GO_OPEN_PATTERNS:
@@ -1286,10 +1293,17 @@ async def agent_static_analysis(state: PipelineState):
                         if m:
                             var_name = m.group(1)
                             # Check if a defer <var>.Close() exists in the next 5 lines
-                            lookahead = "\n".join(lines[i + 1 : i + 6])
+                            # Match actual defer statements, not mentions in comments.
+                            lookahead = []
+                            for following in lines[i + 1 : i + 6]:
+                                if re.match(r"^\s*func\b", following):
+                                    break
+                                lookahead.append(following)
+                            close = re.compile(r"^\s*defer\s+" + re.escape(var_name) +
+                                               (r"\.Body\.Close\(\)" if desc == "http.Get/Post" else r"\.Close\(\)") +
+                                               r"\s*;?\s*(?://.*)?$")
                             if (
-                                f"defer {var_name}.Close()" not in lookahead
-                                and f"defer {var_name}.Body.Close()" not in lookahead
+                                not any(close.match(line) for line in lookahead)
                             ):
                                 findings.append(
                                     {
@@ -1302,6 +1316,9 @@ async def agent_static_analysis(state: PipelineState):
                                     }
                                 )
                             break
+                # Do not credit partial or invalid UTF-8 reads.
+                if "/*" not in content and "`" not in content:
+                    covered("go_leak_detector", rel_path, content)
             except Exception:
                 pass
 

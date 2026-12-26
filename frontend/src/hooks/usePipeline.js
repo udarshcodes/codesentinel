@@ -62,6 +62,7 @@ export function usePipeline(taskId) {
             scanners_failed: stateData.pipeline_state?.scanners_failed === true,
             security_verified: stateData.pipeline_state?.security_verified === true,
             scan_cleared_issue_ids: stateData.pipeline_state?.scan_cleared_issue_ids,
+            deferred_cycle_issue_ids: stateData.pipeline_state?.deferred_cycle_issue_ids,
             security_verification_pending: stateData.pipeline_state?.security_verification_pending === true,
             security_retry_context: stateData.pipeline_state?.security_retry_context || [],
             security_infrastructure_error: stateData.pipeline_state?.security_infrastructure_error === true,

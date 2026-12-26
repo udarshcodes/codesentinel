@@ -29,6 +29,7 @@ class PipelineState(TypedDict, total=False):
     security_retryable: NotRequired[bool]
     security_retry_issue_ids: NotRequired[list]
     scan_cleared_issue_ids: NotRequired[list]
+    deferred_cycle_issue_ids: NotRequired[list]
     last_completed_node: NotRequired[str]
     approval_cycle_id: NotRequired[str]
     
