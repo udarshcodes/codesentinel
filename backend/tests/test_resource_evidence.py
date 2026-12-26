@@ -62,6 +62,40 @@ class Example {
         self.assertEqual(len(list(java_resource_findings(extra))), 2)
         self.assertEqual(len(list(java_resource_findings(source.replace('import java.io.FileReader;', '')))), 2)
 
+    def test_unreachable_or_uninvoked_cleanup_is_not_clearance(self):
+        source = 'function bind(target, cb) {\n target.addEventListener("ready", cb);\n CLEANUP\n}'
+        call = 'target.removeEventListener("ready", cb)'
+        for cleanup in (
+            f'if (false) {{ {call}; }}',
+            f'function unused() {{ {call}; }}',
+            f'return () => {{ if (false) {call}; }};',
+            f'return () => {{ return; {call}; }};',
+            f'return\n () => {{ {call}; }};',
+            f'return () => {{ const unused = () => {call}; }};',
+            f'return () => {{ {call}; }}; // valid disposer',
+        ):
+            findings = list(js_resource_findings(source.replace("CLEANUP", cleanup)))
+            self.assertEqual(len(findings), 0 if "valid disposer" in cleanup else 1, cleanup)
+        for cleanup in (f'{call};', f'return () => {call};'):
+            self.assertEqual(list(js_resource_findings(source.replace("CLEANUP", cleanup))), [])
+        self.assertEqual(len(list(js_resource_findings(source.replace('target.addEventListener', 'return target.addEventListener').replace("CLEANUP", f'{call};')))), 1)
+        timer = 'function start(clock, cb) { const id = clock.setInterval(cb, 1); CLEANUP }'
+        for cleanup in ('if (false) clock.clearInterval(id);',
+                        'return () => { return; clock.clearInterval(id); };',
+                        'function unused() { clock.clearInterval(id); }'):
+            self.assertEqual(len(list(js_resource_findings(timer.replace("CLEANUP", cleanup)))), 1)
+        self.assertEqual(list(js_resource_findings(timer.replace("CLEANUP", "return () => clock.clearInterval(id);"))), [])
+
+    def test_java_conditional_and_unreachable_close_not_clearance(self):
+        source = 'class A { void read() throws Exception { FileReader reader = new FileReader("x"); CLEANUP } }'
+        for cleanup in ('if (false) { reader.close(); }',
+                        'return; reader.close();',
+                        'if (flag) return; reader.close();',
+                        'try { use(reader); } finally { if (flag) reader.close(); }'):
+            self.assertEqual(len(list(java_resource_findings(source.replace("CLEANUP", cleanup)))), 1)
+        for cleanup in ('reader.close();', 'try { use(reader); } finally { reader.close(); }'):
+            self.assertEqual(list(java_resource_findings(source.replace("CLEANUP", cleanup))), [])
+
     def test_comment_and_string_are_not_resource_allocations(self):
         self.assertEqual(list(js_resource_findings('// setInterval(cb, 1)\nlet s = "setTimeout(cb, 1)";')), [])
         self.assertEqual(list(java_resource_findings('// new FileReader(path)\nString s = "new FileReader(path)";')), [])

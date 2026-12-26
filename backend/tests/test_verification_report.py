@@ -1,6 +1,6 @@
 import unittest
 
-from tools.verification_report import describe_post_repair_reviews
+from tools.verification_report import describe_post_repair_reviews, describe_rejected_attempts
 
 
 class VerificationReportTests(unittest.TestCase):
@@ -38,3 +38,22 @@ class VerificationReportTests(unittest.TestCase):
             "deferred_cycle_issue_ids": [1], "security_infrastructure_error": True,
             "security_retry_context": [{"kind": "scanner_failure", "issue": "Scan unavailable"}],
         }))
+
+    def test_rejected_attempt_history_distinguishes_later_application_and_redacts_source(self):
+        state = [
+            {"patch_id": 1, "file": "web/runtime.js", "applied": False,
+             "error": "Search block not found in web/runtime.js:\npassword=PRIVATE_VALUE"},
+            {"patch_id": 2, "file": "web/runtime.js", "applied": False,
+             "error": "Ambiguous SEARCH block"},
+            {"patch_id": "1", "file": "web/runtime.js", "applied": True},
+            {"patch_id": 3, "file": "web/runtime.js", "applied": False,
+             "error": "Batch compatibility fallback must remain intact"},
+            {"patch_id": 3, "file": "web/runtime.js", "applied": True, "excluded_from_validation": True},
+        ]
+        report = describe_rejected_attempts(state)
+        self.assertIn("Rejected patch attempts (3)", report)
+        self.assertIn("finding 1, `web/runtime.js`: Search anchor not found in current source; later proposal applied", report)
+        self.assertIn("finding 2, `web/runtime.js`: Search anchor is ambiguous; no later applied proposal", report)
+        self.assertIn("Previously verified batch fallback; no later applied proposal", report)
+        self.assertNotIn("PRIVATE_VALUE", report)
+        self.assertEqual(describe_rejected_attempts([{"applied": True}]), "")

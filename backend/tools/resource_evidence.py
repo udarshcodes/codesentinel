@@ -37,6 +37,23 @@ def _function_scopes(code):
             yield start, end
 
 
+def _js_cleanup_on_known_path(tail, call):
+    """Recognize immediate cleanup or a directly returned single-call disposer.
+
+    A textual match inside a conditional, string, nested uncalled function,
+    or unreachable statement is not evidence of cleanup. More complex
+    lifecycle patterns remain findings for review.
+    """
+    statement = r"\s*;?\s*"
+    if re.match(r"\s*;\s*" + call + r"\s*;", tail):
+        return True
+    return bool(re.fullmatch(
+        r"\s*;?\s*return[ \t]+\(\s*\)[ \t]*=>\s*(?:"
+        + call + r"|\{\s*" + call + statement + r"\})" + statement,
+        tail,
+    ))
+
+
 def js_resource_findings(source):
     code, literals = _masked(source), _masked(source, strings=False)
     scopes = list(_function_scopes(code))
@@ -61,20 +78,19 @@ def js_resource_findings(source):
             cleanup = pairs[method]
             if method in {"addEventListener", "on"}:
                 registration = re.match(events, literals[m.end():end+1].lstrip())
-                if registration:
+                if registration and re.search(r"(?:^|[;{}])\s*$", code[a:m.start()]):
                     event = registration["event"][1:-1]
                     callback = registration["callback"]
                     capture = (registration["capture"] or "").strip()
                     capture = r"\s*,\s*true" if capture.endswith("true") else r"(?:\s*,\s*false)?"
                     pattern = (prefix + cleanup + r"\s*\(\s*[\"']" + re.escape(event) + r"[\"']\s*,\s*" +
                                re.escape(callback) + capture + r"\s*\)")
-                    cleaned = any(code[x.start():x.start()+len(receiver or cleanup)] == (receiver or cleanup)
-                                  for x in re.compile(pattern).finditer(literals, end+1, b))
+                    cleaned = _js_cleanup_on_known_path(literals[end+1:b], pattern)
             elif method in {"setInterval", "setTimeout"}:
                 declaration = re.search(r"\b(?:const|let|var)\s+(" + _IDENT + r")\s*=\s*$", code[a:m.start()])
                 if declaration:
                     pattern = prefix + cleanup + r"\s*\(\s*" + re.escape(declaration[1]) + r"\s*\)"
-                    cleaned = bool(re.search(pattern, code[end+1:b]))
+                    cleaned = _js_cleanup_on_known_path(literals[end+1:b], pattern)
         if not cleaned:
             yield {"line": source.count("\n", 0, m.start()) + 1,
                    "column": m.start() - source.rfind("\n", 0, m.start()),
@@ -128,8 +144,22 @@ def java_resource_findings(source):
                 elif stack:
                     stack.pop()
             block_end = _end(code, stack[-1]) if stack else None
-            if block_end is not None and re.search(r"(?<![\w$.])" + re.escape(declaration[2]) + r"\s*\.\s*close\s*\(\s*\)", code[m.end():block_end]):
-                continue
+            call_end = _end(code, m.end()-1, "(", ")")
+            if block_end is not None and call_end is not None:
+                tail = code[call_end+1:block_end]
+                close = re.escape(declaration[2]) + r"\s*\.\s*close\s*\(\s*\)\s*;"
+                # Only credit immediate close or an immediately following try
+                # with unconditional finally cleanup. Other closes may sit
+                # behind branches/returns or be skipped by exceptions.
+                if re.match(r"\s*;\s*" + close, tail):
+                    continue
+                attempt = re.match(r"\s*;\s*try\s*\{", tail)
+                if attempt:
+                    try_end = _end(tail, attempt.end()-1)
+                    if try_end is not None and re.match(
+                        r"\s*finally\s*\{\s*" + close + r"\s*\}", tail[try_end+1:]
+                    ):
+                        continue
         yield {"line": source.count("\n", 0, m.start()) + 1,
                    "column": m.start() - source.rfind("\n", 0, m.start()),
                "rule": "java-resource-" + m[1],
