@@ -70,17 +70,21 @@ def apply_patch(diff_content: str, repo_local_path: str, target_file: str, *, ch
 
         modifications = 0
         for block in blocks:
-            if "<<<REPLACE>>>" not in block:
-                continue
-
             parts = block.split("<<<REPLACE>>>")
             if len(parts) != 2:
-                continue
+                return {"success": False, "stderr": "Malformed SEARCH/REPLACE block."}
 
             search_str = strip_markdown(parts[0], target_file)
             replace_str = strip_markdown(parts[1].split("<<<")[0], target_file)
 
             replace_str = strip_conversational_comments(replace_str)
+
+            # An empty or repeated anchor does not authorize an arbitrary edit.
+            if not search_str.strip():
+                return {"success": False, "stderr": "Empty SEARCH block is not allowed."}
+            first_match = content.find(search_str)
+            if first_match >= 0 and content.find(search_str, first_match + 1) >= 0:
+                return {"success": False, "stderr": "Ambiguous SEARCH block; include unique source context."}
 
             # --- Attempt 1: Exact match ---
             if search_str in content:
@@ -89,33 +93,23 @@ def apply_patch(diff_content: str, repo_local_path: str, target_file: str, *, ch
                 continue
 
             # --- Attempt 2: Strip trailing whitespace per line and retry ---
-            search_stripped = "\n".join(
-                line.rstrip() for line in search_str.splitlines()
-            )
-            content_stripped_for_compare = "\n".join(
-                line.rstrip() for line in content.splitlines()
-            )
-            if search_stripped and search_stripped in content_stripped_for_compare:
-                # Find the position in the stripped version and rebuild
-                idx = content_stripped_for_compare.index(search_stripped)
-                # Map back to original: count newlines to find line range
-                before_lines = content_stripped_for_compare[:idx].count("\n")
-                search_line_count = search_stripped.count("\n") + 1
-                original_lines = content.splitlines(keepends=True)
-                # Replace the matched line range
-                replace_lines = replace_str.splitlines(keepends=True)
-                if not replace_str.endswith("\n") and replace_lines:
-                    replace_lines[-1] = (
-                        replace_lines[-1]
-                        if replace_lines[-1].endswith("\n")
-                        else replace_lines[-1] + "\n"
-                    )
-                new_lines = (
-                    original_lines[:before_lines]
-                    + replace_lines
-                    + original_lines[before_lines + search_line_count :]
-                )
-                content = "".join(new_lines)
+            search_lines = [line.rstrip() for line in search_str.splitlines()]
+            original_lines = content.splitlines(keepends=True)
+            normalized = [line.rstrip() for line in original_lines]
+            width = len(search_lines)
+            # The fallback replaces whole lines only. A substring match could
+            # otherwise discard an unrelated prefix or suffix on the same line.
+            matches = [i for i in range(len(normalized) - width + 1)
+                       if normalized[i:i + width] == search_lines]
+            if len(matches) > 1:
+                return {"success": False, "stderr": "Ambiguous whitespace-normalized SEARCH block."}
+            if matches:
+                start = matches[0]
+                end = start + width
+                replacement = replace_str
+                if replacement and original_lines[end - 1].endswith("\n"):
+                    replacement += "\n"
+                content = "".join(original_lines[:start]) + replacement + "".join(original_lines[end:])
                 modifications += 1
                 continue
 

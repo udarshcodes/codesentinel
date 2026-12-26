@@ -85,6 +85,9 @@ def js_contract_patch(source, finding):
         return None
     tests = "\n".join(str(test.get("source") or "") + "\n" + str(test.get("node") or "")
                       for test in evidence.get("tests", []))
+    lifecycle = _js_lifecycle_patch(source, finding, symbol)
+    if lifecycle:
+        return lifecycle
     arithmetic = _js_arithmetic_patch(source, symbol, tests)
     if arithmetic:
         return arithmetic
@@ -103,6 +106,64 @@ def js_contract_patch(source, finding):
     if re.search(r"\bpercentage\b", tests, re.I) and re.search(r"percent|rate", second, re.I):
         if re.fullmatch(r"return\s+" + re.escape(first) + r"\s*\*\s*" + re.escape(second) + r"\s*;", body):
             return _patch(source, body, f"return {first} * ({second} / 100);")
+    return None
+
+
+def _js_lifecycle_patch(source, finding, symbol):
+    """Restore a returned disposer only for an evidenced, simple registration.
+
+    The complete function is the SEARCH anchor, so identical empty callbacks
+    elsewhere cannot be replaced. Never guess ownership, callback identity,
+    dynamic event names, or options with side effects.
+    """
+    evidence = finding.get("test_evidence") or {}
+    if (finding.get("tool") not in {"memory_leak_checker", "node_test_baseline"}
+            or not finding.get("file") or finding["file"] != evidence.get("file")
+            or finding.get("symbol", symbol) != symbol):
+        return None
+    signature = (r"(?m)^(?:export[ \t]+)?function[ \t]+" + re.escape(symbol) +
+                 r"\s*\(\s*(?P<receiver>" + _IDENT + r")\s*,\s*(?P<callback>" +
+                 _IDENT + r")\s*\)\s*\{")
+    # Match a literal event type and the original listener, optionally with
+    # a boolean capture flag (the same flag must be supplied to removal).
+    event = r"""(?P<event>"[A-Za-z0-9_:. -]+"|'[A-Za-z0-9_:. -]+')"""
+    listener = (signature + r"\s*(?P=receiver)\.addEventListener\(\s*" + event +
+                r"\s*,\s*(?P=callback)(?P<capture>\s*,\s*(?:true|false))?\s*\)\s*;"
+                r"\s*(?P<noop>return\s*\(\s*\)\s*=>\s*\{\s*\}\s*;)\s*\}")
+    timer = (signature + r"\s*const\s+(?P<handle>" + _IDENT +
+             r")\s*=\s*(?P=receiver)\.setInterval\(\s*(?P=callback)\s*,\s*\d+\s*\)\s*;"
+             r"\s*(?P<noop>return\s*\(\s*\)\s*=>\s*(?P=handle)\s*;)\s*\}")
+    for pattern, register, cleanup in ((listener, "addEventListener", "removeEventListener"),
+                                       (timer, "setInterval", "clearInterval")):
+        matches = list(re.finditer(pattern, source))
+        if len(matches) != 1:
+            continue
+        match = matches[0]
+        if match["receiver"] == match["callback"]:
+            continue
+        # Require a real mapped test snippet with both adapter methods,
+        # invocation of the function and an assertion. Names alone or a
+        # diagnostic mentioning cleanup are not a behavioral contract.
+        if not any(
+            isinstance(test.get("source"), str)
+            and re.search(r"\b" + re.escape(symbol) + r"\s*\(", test["source"])
+            and re.search(r"\b" + register + r"\s*\(", test["source"])
+            and re.search(r"\b" + cleanup + r"\s*\(", test["source"])
+            and re.search(r"\bassert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\s*\(", test["source"])
+            for test in evidence.get("tests", [])
+        ):
+            continue
+        if register == "addEventListener":
+            args = f'{match["event"]}, {match["callback"]}' + (match["capture"] or "")
+        else:
+            if match["handle"] in {match["receiver"], match["callback"]}:
+                continue
+            args = match["handle"]
+        new = f'return () => {{ {match["receiver"]}.{cleanup}({args}); }};'
+        old = match.group()
+        start, end = match.span("noop")
+        replacement = source[match.start():start] + new + source[end:match.end()]
+        return _patch(source, old, replacement)
     return None
 
 
