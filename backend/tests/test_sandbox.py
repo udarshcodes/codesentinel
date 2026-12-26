@@ -483,3 +483,26 @@ def test_readonly_polyglot_baselines_execute_with_prepared_node_dependencies(saf
     }, result["scanner_notes"]
     assert not (repo / "node_modules").exists()
     assert {p.relative_to(repo): p.read_bytes() for p in repo.rglob("*") if p.is_file()} == original
+
+
+def test_standalone_java_main_compiles_and_runs_readonly(safe_repo_path):
+    from pathlib import Path
+    from tools.test_evidence import standalone_java_suites, suite_failure_targets
+    repo = Path(safe_repo_path)
+    source = repo / "TextCheck.java"
+    source.write_text('public class TextCheck {\n public static boolean empty(String s) {\n return s == "";\n }\n}\n')
+    test = repo / "TextCheckTest.java"
+    test.write_text('public class TextCheckTest {\n public static void main(String[] args) {\n'
+                    ' if (!TextCheck.empty(new String(new char[0]))) {\n'
+                    ' throw new AssertionError("content equality");\n }\n }\n}\n')
+    original_test = test.read_bytes()
+    label, command = standalone_java_suites(str(repo))[0]
+    result = run_sandboxed_subprocess(command, cwd=str(repo), read_only_repo=True, timeout=60)
+    assert result["status"] == "FAILED", result
+    targets = suite_failure_targets(str(repo), result["stdout"] + "\n" + result["stderr"], label)
+    assert [(target["file"], target["symbol"]) for target in targets] == [("TextCheck.java", "empty")]
+    source.write_text(source.read_text().replace('s == ""', '"".equals(s)'))
+    result = run_sandboxed_subprocess(command, cwd=str(repo), read_only_repo=True, timeout=60)
+    assert result["status"] == "SUCCESS", result
+    assert test.read_bytes() == original_test
+    assert not list(repo.glob("*.class"))

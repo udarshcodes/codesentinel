@@ -1,12 +1,13 @@
 import os
 import json
 import shlex
-import re
 from models.pipeline_state import PipelineState
 from tools.confidence_calc import calculate_pipeline_confidence
 from tools.pipeline_outcome import invalidated_security_evidence
 from tools.sandbox_runner import run_sandboxed_subprocess
 from tools.safe_repo import safe_path_exists, safe_read_text
+from tools.test_suite_status import classify_test_suite_status
+from tools.test_evidence import node_manifest_paths
 
 # Command registry to prevent arbitrary command injection.
 # We map the base command to the exact allowed executable and arguments.
@@ -45,44 +46,6 @@ def _validate_and_parse_cmd(cmd_str: str) -> list[str]:
             except ValueError:
                 return []
     return []
-
-
-def classify_test_suite_status(label, result):
-    """Prefer runner summary counts to incidental zero-test text."""
-    status = result.get("status", "ERROR")
-    output = result.get("stdout", "") + "\n" + result.get("stderr", "")
-    if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", output):
-        return "UNAVAILABLE"
-    # Preserve actual execution errors; pytest's exit 5 specifically means no tests.
-    if status != "SUCCESS":
-        if label == "Python" and result.get("returncode") == 5:
-            return "NO_TESTS"
-        return status
-    clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
-    if label.startswith("Node.js"):
-        counts = re.findall(r"(?m)^(?:#|ℹ)[ \t]+tests[ \t]+(\d+)[ \t]*$", clean)
-        if counts:
-            return "SUCCESS" if any(int(n) > 0 for n in counts) else "NO_TESTS"
-        # Jest/Vitest summary lines (as opposed to test case names).
-        counts = re.findall(r"(?mi)^[ \t]*Tests[ \t]*:?[ \t]+(?:.*?,[ \t]*)?(\d+)[ \t]+total\b", clean)
-        if counts:
-            return "SUCCESS" if any(int(n) > 0 for n in counts) else "NO_TESTS"
-    elif label == "Python":
-        if re.search(r"(?m)^=*[ \t]*[1-9]\d* passed\b", clean):
-            return "SUCCESS"
-    elif label == "Rust":
-        counts = re.findall(r"(?m)^test result: .*?\b(\d+) passed;[ \t]*(\d+) failed;", clean)
-        if counts:
-            return "SUCCESS" if any(int(p) + int(f) > 0 for p, f in counts) else "NO_TESTS"
-    elif label == "Go":
-        if re.search(r"(?m)^ok[ \t]+", clean):
-            return "SUCCESS"
-        if re.search(r"(?m)^\?[ \t]+.*\[no test files\]", clean):
-            return "NO_TESTS"
-    # Anchored runner messages only: never match test names or unrelated text.
-    if re.search(r"(?mi)^[ \t]*(?:ran[ \t]+0 tests?\b|no tests ran\b|no tests found\b|0 tests?\b|=+[ \t]*no tests ran\b)", clean):
-        return "NO_TESTS"
-    return status
 
 
 async def agent_validator(state: PipelineState):
@@ -307,11 +270,7 @@ async def agent_validator(state: PipelineState):
 
     # Build verification stage
     build_passed = True
-    pkg_paths = []
-    for candidate in ["frontend/package.json", "backend/package.json", "package.json"]:
-        p = os.path.join(repo_local_path, candidate.replace("/", os.sep))
-        if safe_path_exists(repo_local_path, candidate):
-            pkg_paths.append(p)
+    pkg_paths = [os.path.join(repo_local_path, path) for path in node_manifest_paths(repo_local_path)]
 
     for pkg_path in pkg_paths:
         build_cwd = os.path.dirname(pkg_path)
@@ -467,12 +426,12 @@ async def agent_validator(state: PipelineState):
         # Discover actual project manifests and Python tests independently of
         # the model's single-framework suggestion. Every recognized project
         # gets a full test command; a hint cannot suppress another ecosystem.
-        from tools.test_evidence import has_python_tests, bounded_diagnostics
+        from tools.test_evidence import has_python_tests, bounded_diagnostics, standalone_java_suites
         suites = []
         if any(safe_path_exists(repo_local_path, path) for path in ("pyproject.toml", "setup.py", "requirements.txt")) or has_python_tests(repo_local_path):
             suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no"], repo_local_path))
         for pkg_path in pkg_paths:
-            relative = os.path.relpath(pkg_path, repo_local_path)
+            relative = os.path.relpath(pkg_path, repo_local_path).replace(os.sep, "/")
             try:
                 pkg = json.loads(safe_read_text(repo_local_path, relative))
                 test = pkg.get("scripts", {}).get("test", "")
@@ -491,6 +450,8 @@ async def agent_validator(state: PipelineState):
         if safe_path_exists(repo_local_path, "Cargo.toml"):
             suites.append(("Rust", ["cargo", "test"], repo_local_path))
 
+        suites.extend((label, command, repo_local_path) for label, command in standalone_java_suites(repo_local_path))
+
         test_framework = state.get("knowledge_graph", {}).get("test_framework", "")
         if not suites and test_framework:
             cmd = _validate_and_parse_cmd(test_framework)
@@ -502,7 +463,10 @@ async def agent_validator(state: PipelineState):
                 all_passed = False
 
         for label, cmd, cwd in suites:
-            res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
+            if label.startswith("Java ("):
+                res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60, read_only_repo=True)
+            else:
+                res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
             output = res.get("stdout", "") + "\n" + res.get("stderr", "")
             effective_status = classify_test_suite_status(label, res)
             test_suites.append({"name": label, "status": effective_status,
@@ -514,6 +478,29 @@ async def agent_validator(state: PipelineState):
                 suite_failure_logs.append(("Python" if "pytest" in cmd else label, output))
         if not suites:
             test_logs += "\nNo recognized test frameworks found to execute.\n"
+
+        # A previously discovered test contract must be checked again. In a
+        # polyglot repository, another passing suite cannot replace a missing
+        # or emptied suite (e.g. removed script, filtered or skipped tests).
+        expected = {suite["name"] for suite in (state.get("baseline_test_suites") or [])
+                    if suite.get("status") in {"SUCCESS", "FAILED", "UNAVAILABLE", "SKIPPED"}}
+        # Older checkpoints may have mapped test evidence but no baseline list.
+        expected.update(((issue.get("original_finding") or {}).get("test_evidence") or {}).get("suite")
+                        for issue in state.get("investigated_issues", []))
+        final = {suite["name"]: suite for suite in test_suites}
+        for label in sorted(expected - {None, ""}):
+            observed = final.get(label)
+            if observed is None or observed["status"] == "NO_TESTS":
+                diagnostic = (f"{label}: previously discovered test contract "
+                              "was not executed during final validation; review required.")
+                if observed is None:
+                    test_suites.append({"name": label, "status": "UNAVAILABLE", "logs": diagnostic})
+                else:
+                    observed["logs"] += "\n" + diagnostic
+                    observed["status"] = "UNAVAILABLE"
+                test_logs += "\n" + diagnostic + "\n"
+                suite_failed = True
+                all_passed = False
 
     investigated_issues = state.get("investigated_issues", [])
     from tools.test_evidence import collection_import_patch_ids, failed_patch_ids, suite_failure_targets, bounded_diagnostics

@@ -18,7 +18,7 @@ def is_test_file(path):
     parts = path.replace("\\", "/").split("/")
     name = parts[-1]
     return any(part in {"test", "tests", "__tests__"} for part in parts[:-1]) or (
-        name.startswith("test_") or name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", ".spec.ts", ".test.mjs", ".spec.mjs", ".test.cjs", ".spec.cjs", "_test.go"))
+        name.startswith("test_") or name.endswith(("_test.py", ".test.js", ".spec.js", ".test.ts", ".spec.ts", ".test.mjs", ".spec.mjs", ".test.cjs", ".spec.cjs", "_test.go", "Test.java", "Tests.java"))
     )
 
 
@@ -32,6 +32,39 @@ def has_python_tests(repo):
         if any(f.endswith(".py") and (f.startswith("test_") or f.endswith("_test.py")) for f in files):
             return True
     return False
+
+
+def node_manifest_paths(repo):
+    """Discover standalone Node projects consistently, including nested apps.
+
+    Ignore dependency caches, generated output and test fixture directories.
+    Retain the historical root/frontend/backend ordering for existing reports.
+    Other manifests are considered when they configure checks or have a lock.
+    """
+    import json
+    from tools.safe_repo import safe_path_exists
+    conventional = ("frontend/package.json", "backend/package.json", "package.json")
+    found = [path for path in conventional if safe_path_exists(repo, path)]
+    additional = []
+    for index, (root, dirs, files, _) in enumerate(safe_walk(repo)):
+        if index >= 5000:
+            break
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED | {"fixtures", "__fixtures__", "testdata"} and not d.startswith("."))
+        if "package.json" not in files:
+            continue
+        path = os.path.relpath(os.path.join(root, "package.json"), repo).replace(os.sep, "/")
+        if path in found:
+            continue
+        if "package-lock.json" in files:
+            additional.append(path)
+            continue
+        try:
+            scripts = json.loads(safe_read_text(repo, path, max_bytes=256_000)).get("scripts", {})
+            if isinstance(scripts, dict) and any(scripts.get(name) for name in ("test", "build", "lint")):
+                additional.append(path)
+        except (ValueError, OSError, AttributeError):
+            continue
+    return found + sorted(additional)
 
 
 def _parse(repo, path):
@@ -116,7 +149,7 @@ def enrich_findings(repo, findings, logs, suite="Python"):
                 finding["test_evidence"] = target
             continue
         updated.append({"file": target["file"], "line": target["line"], "symbol": target["symbol"],
-                        "tool": {"Python": "pytest_baseline", "Go": "go_test_baseline", "Rust": "rust_test_baseline"}.get(suite, "node_test_baseline"), "category": "functional", "severity": "HIGH",
+                        "tool": ("java_test_baseline" if suite.startswith("Java (") else {"Python": "pytest_baseline", "Go": "go_test_baseline", "Rust": "rust_test_baseline"}.get(suite, "node_test_baseline")), "category": "functional", "severity": "HIGH",
                         "issue": f"Existing test failure involving {target['symbol']}; inspect the test contract and implementation.",
                         "test_evidence": target})
     return updated
@@ -189,7 +222,7 @@ def failed_patch_ids(repo, logs, patches, issues, suite="Python"):
 # Native Node TAP, Go's test runner and Rust's test harness all report failed
 # test identities. Restrict mapping to straightforward, local source contracts;
 # avoid guessing when a test exercises several implementation functions.
-BASELINE_TOOLS = {"pytest_baseline", "node_test_baseline", "go_test_baseline", "rust_test_baseline"}
+BASELINE_TOOLS = {"pytest_baseline", "node_test_baseline", "go_test_baseline", "rust_test_baseline", "java_test_baseline"}
 
 
 def _read(repo, path):
@@ -234,6 +267,7 @@ def anchor_finding_symbols(repo, findings):
         ".cjs": r"^(?:async\s+)?function\s+([\w$]+)\s*\(",
         ".ts": r"^(?:export\s+)?(?:async\s+)?function\s+([\w$]+)\s*\(",
         ".go": r"^func\s+(\w+)\s*\(",
+        ".java": r"^[ \t]*(?:public|private|protected)[ \t]+static[ \t]+[\w.<>\[\]]+[ \t]+(\w+)\s*\(",
         ".rs": r"^(?:pub\s+)?(?:async\s+)?fn\s+(\w+)\s*\(",
     }
     for finding in findings:
@@ -382,6 +416,91 @@ def rust_failure_targets(repo, logs):
     return _combine(result)
 
 
+# Standalone Java test mains with an adjacent, same-named implementation.
+# Build and run within ONE isolated container: separate invocations lose /tmp.
+# The script is constant, and all repository-controlled paths are positional
+# arguments, never shell code. Disable annotation processing and ambient classpaths.
+_JAVA_MAIN_COMMAND = """set -eu
+command -v javac >/dev/null && command -v java >/dev/null || exit 127
+out=$(mktemp -d /tmp/cs-java.XXXXXX)
+javac -proc:none -classpath "$out" -sourcepath "$out" -d "$out" "$1" "$2"
+exec java -ea -cp "$out" "$3"
+"""
+_JAVA_PACKAGE = r"(?m)^\s*package\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*;"
+_JAVA_METHOD = r"^[ \t]*(?:public|private|protected)[ \t]+static[ \t]+[\w.<>\[\]]+[ \t]+(\w+)\s*\("
+
+
+def _standalone_java_pair(repo, test):
+    from tools.safe_repo import safe_path_exists
+    # Restrict to ordinary Java paths and matching source/test pairs. Do not
+    # pass paths beginning with '-' or '@' as javac arguments.
+    if not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z_]\w*Test\.java", test):
+        return None
+    if any(part in {".", ".."} for part in test.split("/")):
+        return None
+    directory, name = os.path.split(test)
+    implementation = os.path.join(directory, name[:-9] + ".java").replace(os.sep, "/")
+    # Maven/Gradle projects are handled by their configured framework.
+    ancestor = directory
+    while True:
+        if any(safe_path_exists(repo, os.path.join(ancestor, manifest))
+               for manifest in ("pom.xml", "build.gradle", "build.gradle.kts")):
+            return None
+        if not ancestor:
+            break
+        ancestor = os.path.dirname(ancestor)
+    test_source, source = _read(repo, test), _read(repo, implementation)
+    if not source or not re.search(r"\bpublic\s+static\s+void\s+main\s*\(\s*String\s*\[\s*\]\s+\w+\s*\)", test_source):
+        return None
+    test_class = name[:-5]
+    if not re.search(r"\bclass\s+" + re.escape(test_class) + r"\b", test_source):
+        return None
+    package = re.search(_JAVA_PACKAGE, test_source)
+    source_package = re.search(_JAVA_PACKAGE, source)
+    if (package[1] if package else "") != (source_package[1] if source_package else ""):
+        return None
+    qualified = (package[1] + "." if package else "") + test_class
+    return implementation, qualified, test_source, source
+
+
+def standalone_java_suites(repo):
+    """Identify standalone, explicitly executable paired Java test classes."""
+    suites = []
+    for test in sorted(_files(repo, "Test.java")):
+        pair = _standalone_java_pair(repo, test)
+        if pair:
+            implementation, qualified, _, _ = pair
+            suites.append((f"Java ({test})", ["sh", "-c", _JAVA_MAIN_COMMAND, "cs-java",
+                           "./" + implementation, "./" + test, qualified]))
+    return suites
+
+
+def java_failure_targets(repo, logs, suite):
+    """Map only a Java assertion's direct, unique local static method call."""
+    test = suite[6:-1]
+    pair = _standalone_java_pair(repo, test)
+    if not pair or not re.search(r"(?m)^Exception in thread \"main\" java\.lang\.AssertionError\b", logs):
+        return []
+    implementation, qualified, test_source, source = pair
+    frame = re.search(r"(?m)^\s*at " + re.escape(qualified) + r"\.main\("
+                      + re.escape(os.path.basename(test)) + r":(\d+)\)\s*$", logs)
+    lines = test_source.splitlines()
+    if not frame or not 1 <= int(frame[1]) <= len(lines):
+        return []
+    index = int(frame[1]) - 1
+    snippet = lines[index]
+    # Explicit assertion throw on the following line of a simple if guard.
+    if re.fullmatch(r"\s*throw new AssertionError\(.*\);\s*", snippet) and index:
+        if re.match(r"\s*if\s*\(", lines[index - 1]):
+            snippet = lines[index - 1] + "\n" + snippet
+    cls = os.path.basename(implementation)[:-5]
+    calls = set(re.findall(r"\b" + re.escape(cls) + r"\.(\w+)\s*\(", snippet))
+    candidates = [item for item in _definitions(source, _JAVA_METHOD) if item[0] in calls]
+    if len(calls) != 1 or len(candidates) != 1:
+        return []
+    return [_target(implementation, *candidates[0], f"{test}::main:{index + 1}", frame[0].strip(), snippet)]
+
+
 def suite_failure_targets(repo, logs, suite="Python"):
     if suite == "Python":
         return pytest_failure_targets(repo, logs)
@@ -391,6 +510,8 @@ def suite_failure_targets(repo, logs, suite="Python"):
         return go_failure_targets(repo, logs)
     if suite == "Rust":
         return rust_failure_targets(repo, logs)
+    if suite.startswith("Java (") and suite.endswith(")"):
+        return java_failure_targets(repo, logs, suite)
     return []
 
 
@@ -421,15 +542,14 @@ def collect_baseline_evidence(repo, findings, notes):
     from tools.project_dependencies import prepare_python_dependencies
     from tools.node_dependencies import prepare_node_dependencies
     from tools.sandbox_runner import run_sandboxed_subprocess
+    from tools.test_suite_status import classify_test_suite_status
 
     if not repo or not os.path.isdir(repo):
         return {}
     suites = []
     if has_python_tests(repo):
         suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no", "-p", "no:cacheprovider"], repo, prepare_python_dependencies))
-    for path in ("frontend/package.json", "backend/package.json", "package.json"):
-        if not safe_path_exists(repo, path):
-            continue
+    for path in node_manifest_paths(repo):
         try:
             script = json.loads(_read(repo, path)).get("scripts", {}).get("test", "")
             if script and 'echo "Error: no test specified"' not in script:
@@ -440,11 +560,13 @@ def collect_baseline_evidence(repo, findings, notes):
         suites.append(("Go", ["go", "test", "-vet=off", "./..."], repo, None))
     if safe_path_exists(repo, "Cargo.toml"):
         suites.append(("Rust", ["cargo", "test", "--locked"], repo, None))
+    suites.extend((label, command, repo, None) for label, command in standalone_java_suites(repo))
     if not suites:
         return {}
     updated = list(findings)
     notes = list(notes)
     statuses = []
+    suite_statuses = []
     for label, command, cwd, prepare in suites:
         status = "UNAVAILABLE"
         try:
@@ -455,18 +577,17 @@ def collect_baseline_evidence(repo, findings, notes):
             else:
                 result = run_sandboxed_subprocess(command, cwd=cwd, timeout=90, read_only_repo=True, max_output_bytes=1_000_000)
                 logs = result.get("stdout", "") + "\n" + result.get("stderr", "")
-                status = result.get("status", "UNAVAILABLE")
+                status = classify_test_suite_status(label, result)
                 if status == "FAILED":
-                    if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", logs):
-                        status = "UNAVAILABLE"
-                    else:
-                        updated = enrich_findings(repo, updated, logs, suite=label)
-                        mapped = len(suite_failure_targets(repo, logs, suite=label))
-                        notes.append(f"{label} baseline tests failed; {mapped} implementation symbols have mapped test evidence. Unmapped failures require validation review.")
-                        if not mapped:
-                            notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(logs.strip(), 1200) or 'No test output was captured.'}")
+                    updated = enrich_findings(repo, updated, logs, suite=label)
+                    mapped = len(suite_failure_targets(repo, logs, suite=label))
+                    notes.append(f"{label} baseline tests failed; {mapped} implementation symbols have mapped test evidence. Unmapped failures require validation review.")
+                    if not mapped:
+                        notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(logs.strip(), 1200) or 'No test output was captured.'}")
                 if status == "SUCCESS":
                     notes.append(f"{label} baseline test command succeeded; final validation still runs all recognized suites.")
+                elif status in {"NO_TESTS", "SKIPPED"}:
+                    notes.append(f"{label} baseline runner reported no executed passing tests ({status}); no baseline pass is claimed.")
                 elif status != "FAILED":
                     status = "UNAVAILABLE"
                     notes.append(f"{label} baseline test execution was unavailable or timed out; no baseline pass is claimed.")
@@ -475,8 +596,10 @@ def collect_baseline_evidence(repo, findings, notes):
             status = "UNAVAILABLE"
             notes.append(f"{label} baseline test execution could not be completed.")
         statuses.append(status)
-    return {"static_findings": updated, "scanner_notes": notes,
-            "baseline_test_status": "FAILED" if "FAILED" in statuses else "UNAVAILABLE" if "UNAVAILABLE" in statuses else "SUCCESS"}
+        suite_statuses.append({"name": label, "status": status})
+    return {"static_findings": updated, "scanner_notes": notes, "baseline_test_suites": suite_statuses,
+            "baseline_test_status": ("FAILED" if "FAILED" in statuses else "UNAVAILABLE" if "UNAVAILABLE" in statuses
+                                     else "SKIPPED" if "SKIPPED" in statuses else "SUCCESS" if "SUCCESS" in statuses else "NO_TESTS")}
 
 
 def bounded_diagnostics(logs, limit=6000):

@@ -243,6 +243,34 @@ def rust_unsigned_mean_patch(source, finding):
     return _patch(source, old, new)
 
 
+def java_string_content_patch(source, finding):
+    """Repair direct empty-string identity comparison when a mapped test
+    explicitly requires a freshly allocated empty String to compare equal."""
+    evidence = finding.get("test_evidence") or {}
+    symbol = evidence.get("symbol")
+    path = finding.get("file") or ""
+    if (finding.get("tool") != "java_test_baseline" or path != evidence.get("file")
+            or not path.endswith(".java") or not isinstance(symbol, str)
+            or not re.fullmatch(r"[A-Za-z_]\w*", symbol)):
+        return None
+    cls = path.rsplit("/", 1)[-1][:-5]
+    contract = re.compile(r'\s*if\s*\(\s*!\s*' + re.escape(cls + "." + symbol)
+                          + r'\s*\(\s*new\s+String\s*\(\s*(?:""|new\s+char\s*\[\s*0\s*\])'
+                          r'\s*\)\s*\)\s*\)\s*\{\s*throw new AssertionError\(.*\);\s*')
+    if not str(evidence.get("suite", "")).startswith("Java (") or not any(
+            isinstance(test.get("source"), str) and contract.fullmatch(test["source"])
+            for test in evidence.get("tests", [])):
+        return None
+    pattern = re.compile(r'(?m)^[ \t]*public[ \t]+static[ \t]+boolean[ \t]+'
+                         + re.escape(symbol) + r'\s*\(\s*(?:java\.lang\.)?String\s+(?P<arg>[A-Za-z_]\w*)'
+                         r'\s*\)\s*\{\s*(?P<body>return\s+(?P=arg)\s*==\s*""\s*;)\s*\}')
+    matches = list(pattern.finditer(source))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    return _patch(source, match["body"], 'return "".equals(' + match["arg"] + ');')
+
+
 def introduces_destructive_dom_clear(path, before, after):
     """Reject new adjacent writes that erase the text just rendered."""
     if not path.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
