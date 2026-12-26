@@ -6,7 +6,7 @@ from tools.confidence_calc import calculate_pipeline_confidence
 from tools.subprocess_runner import run_isolated_subprocess
 from tools.pipeline_outcome import has_unresolved_advisories, requires_manual_review
 from tools.repair_scope import apply_scoped_patch
-from tools.verification_report import describe_post_repair_reviews
+from tools.verification_report import describe_post_repair_reviews, describe_rejected_attempts
 
 
 async def agent_pr_author(state: PipelineState):
@@ -181,6 +181,7 @@ async def agent_pr_author(state: PipelineState):
                 desc += "\n\n#### " + str(suite.get("name", "Suite"))[:120] + "\n```text\n" + str(suite.get("logs", ""))[-6000:].replace("```", "~~~") + "\n```"
             if state.get("scanner_notes"):
                 desc += "\n\n### Scan coverage\n" + "\n".join(f"- {note}" for note in state["scanner_notes"])
+            desc += describe_rejected_attempts(patches)
             desc += describe_manual_findings(state)
 
             if needs_review:
