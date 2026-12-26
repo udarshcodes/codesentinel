@@ -11,7 +11,7 @@ from tools.safe_repo import safe_path_exists
 from tools.safe_path import open_safe
 from tools.remediations import introduces_legacy_ast_api
 from tools.contract_repairs import (native_echo_patch, js_contract_patch, python_arithmetic_patch, python_missing_method_call_patch, introduces_destructive_dom_clear,
-                                    introduces_scanner_suppression)
+                                    introduces_scanner_suppression, rust_unsigned_mean_patch)
 from tools.repair_scope import apply_scoped_patch, repair_scope_guard
 
 
@@ -183,7 +183,7 @@ Attempt Count: {touched.get("attempt_count")}
         prompt = f"""{CODE_GENERATOR_SYSTEM}
 
 Issue to fix: {plan.get("proposed_action") or plan.get("action") or plan.get("issue_summary")}
-Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; never introduce third-party imports without existing dependency or source evidence. For query optimization prefer the existing batch/eager-loading API proven by the test contract; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Preserve numeric precision unless the contract explicitly requires rounding. For arithmetic parsers validate the entire input, support unary signs, bound expression size, computation and intermediate numeric values, and reject malformed expressions rather than silently ignoring tokens. For authorization repairs, never invent roles or permissions; use only explicit repository policy or read-only positive authorization evidence, deny unknown roles and request manual review when the intended policy is ambiguous. For literal DOM rendering use textContent alone: assigning innerHTML afterward can erase the rendered text. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
+Preserve existing behavior demonstrated by the read-only test evidence. For modern Python AST use ast.Constant and .value with explicit numeric type checks; do not introduce deprecated ast.Num or .n. Check actual repository API signatures and types; never introduce third-party imports without existing dependency or source evidence. For query optimization prefer the existing batch/eager-loading API proven by the test contract; do not invent ORM methods or replace a supported arithmetic language with a literal-only parser. Preserve numeric precision unless the contract explicitly requires rounding. For Rust integer reductions, widen operands before accumulation or use an equivalent overflow-safe algorithm; do not narrow slice lengths before division. For arithmetic parsers validate the entire input, support unary signs, bound expression size, computation and intermediate numeric values, and reject malformed expressions rather than silently ignoring tokens. For authorization repairs, never invent roles or permissions; use only explicit repository policy or read-only positive authorization evidence, deny unknown roles and request manual review when the intended policy is ambiguous. For literal DOM rendering use textContent alone: assigning innerHTML afterward can erase the rendered text. Do not substitute one dynamic code execution mechanism for another. For shell injection repairs, do not introduce a PATH-dependent or user-controlled executable; prefer a native API where it preserves the return contract, otherwise use a trusted configured absolute executable path with shell=False and separate arguments. Never silence a scanner or weaken a test to obtain verification. Do not edit, delete, skip or weaken tests to obtain a pass.
 {protected_scope_note}
 Original Issue Context: {json.dumps(issue)}
 When test evidence includes a supplied clock, database, mock or other dependency, use that existing object's API exactly as shown in the test. Never replace it with a global API or invent a new query signature.
@@ -212,6 +212,8 @@ Current file content:
             if not fixed_content and target_file.endswith((".js", ".mjs", ".cjs")):
                 from tools.batch_compatibility import js_batch_loading_patch
                 fixed_content = js_batch_loading_patch(file_content, finding) or js_contract_patch(file_content, finding)
+            if not fixed_content and target_file.endswith(".rs"):
+                fixed_content = rust_unsigned_mean_patch(file_content, finding)
             if not fixed_content and finding.get("tool") == "ast_perf_checker":
                 from tools.python_batch_evidence import batch_loading_patch
                 fixed_content = batch_loading_patch(file_content, finding)
