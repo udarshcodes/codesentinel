@@ -12,7 +12,7 @@ def has_unresolved_advisories(state):
     # Uninvestigated detections are unresolved, even if all attempted repairs passed.
     planned = {str(f['issue_id']) for f in state.get('repair_plan', []) if 'issue_id' in f}
     applied = {str(p.get('patch_id')) for p in state.get('patches', []) if isinstance(p, dict) and p.get('applied')}
-    return bool(state.get('uninvestigated_findings') or state.get('unplanned_issue_ids') or (planned - applied)) or any(requires_manual_review(issue) for issue in state.get('investigated_issues', []))
+    return bool(state.get('deferred_cycle_issue_ids') or state.get('uninvestigated_findings') or state.get('unplanned_issue_ids') or (planned - applied)) or any(requires_manual_review(issue) for issue in state.get('investigated_issues', []))
 
 
 def pipeline_outcome(state):
@@ -32,6 +32,6 @@ def pipeline_outcome(state):
 def invalidated_security_evidence():
     """Security evidence belongs to the workspace revision that was scanned."""
     return {"security_verified": False, "security_retry_context": [],
-            "security_retry_issue_ids": [], "scan_cleared_issue_ids": [], "security_retryable": False,
+            "security_retry_issue_ids": [], "scan_cleared_issue_ids": [], "deferred_cycle_issue_ids": [], "security_retryable": False,
             "security_infrastructure_error": False,
             "security_verification_pending": True}

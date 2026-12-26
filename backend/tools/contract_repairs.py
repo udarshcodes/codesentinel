@@ -208,3 +208,100 @@ def introduces_scanner_suppression(before, after):
                          r"eslint-disable(?:-next-line|-line)?\b|pylint\s*:\s*disable\b)")
     return bool(Counter(m.group().lower() for m in pattern.finditer(after)) -
                 Counter(m.group().lower() for m in pattern.finditer(before)))
+
+
+def python_arithmetic_patch(source, finding):
+    """Replace direct eval only when a narrow arithmetic-only contract is explicit."""
+    identity = _finding_identity(finding)
+    if not identity or identity[0] != "dynamic-eval":
+        return None
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    builtins = {"eval", "type", "int", "float", "str", "len", "abs", "sum", "isinstance",
+                "ValueError", "SyntaxError", "RecursionError", "OverflowError"}
+    # A shadowed builtin could change the original or generated contract.
+    if any((isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and n.id in builtins)
+           or (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in builtins)
+           or (isinstance(n, ast.alias) and (n.asname or n.name.split(".")[0]) in builtins)
+           or (isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names))
+           for n in ast.walk(tree)):
+        return None
+    matches = []
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.decorator_list:
+            continue
+        if finding.get("symbol") and fn.name != finding["symbol"]:
+            continue
+        doc = ast.get_docstring(fn) or ""
+        if not re.search(r"\barithmetic(?:\s+expressions?)?\s+only\b|\bonly\s+arithmetic\b", doc, re.I):
+            continue
+        args = fn.args
+        if len(args.args) != 1 or args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg:
+            continue
+        arg = args.args[0].arg
+        if arg in builtins | {"ast", "math", "operator", "tree", "visit", "checked", "operators"}:
+            continue
+        if len(fn.body) != 2 or not isinstance(fn.body[1], ast.Return):
+            continue
+        ret = fn.body[1]
+        call = ret.value
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+                or call.func.id != "eval" or len(call.args) != 1 or call.keywords
+                or not isinstance(call.args[0], ast.Name) or call.args[0].id != arg):
+            continue
+        if not finding.get("symbol") and not (ret.lineno <= finding["line"] <= ret.end_lineno):
+            continue
+        if ret.lineno != ret.end_lineno or ret.col_offset != 4:
+            continue
+        old = ast.get_source_segment(source, ret)
+        new = """import ast
+    import math
+    import operator
+
+    if type(ARG) is not str or len(ARG) > 2048:
+        raise ValueError("Expected a bounded arithmetic expression")
+    try:
+        tree = ast.parse(ARG.strip(" \t"), mode="eval")
+    except (SyntaxError, RecursionError, ValueError) as error:
+        raise ValueError("Invalid arithmetic expression") from error
+    if sum(1 for _ in ast.walk(tree)) > 256:
+        raise ValueError("Arithmetic expression is too complex")
+    operators = {
+        ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+        ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod, ast.Pow: operator.pow,
+    }
+
+    def checked(value):
+        if type(value) is int and value.bit_length() <= 4096:
+            return value
+        if type(value) is float and math.isfinite(value):
+            return value
+        raise ValueError("Expected a bounded real number")
+
+    def visit(node):
+        if isinstance(node, ast.Constant):
+            return checked(node.value)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in (ast.UAdd, ast.USub):
+            value = visit(node.operand)
+            return checked(-value if isinstance(node.op, ast.USub) else +value)
+        if isinstance(node, ast.BinOp) and type(node.op) in operators:
+            left, right = visit(node.left), visit(node.right)
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > 1024:
+                    raise ValueError("Exponent is too large")
+                if type(left) is int and type(right) is int and right > 0:
+                    if abs(left) > 1 and left.bit_length() * right > 4096:
+                        raise ValueError("Power exceeds the integer limit")
+            try:
+                return checked(operators[type(node.op)](left, right))
+            except OverflowError as error:
+                raise ValueError("Arithmetic result is too large") from error
+        raise ValueError("Only real arithmetic is supported")
+
+    return visit(tree.body)"""
+        # Parameter replacement is literal, and the source block is unique.
+        matches.append(_patch(source, old, re.sub(r"\bARG\b", lambda _: arg, new)))
+    return matches[0] if len(matches) == 1 else None

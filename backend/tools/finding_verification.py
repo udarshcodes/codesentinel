@@ -65,3 +65,43 @@ def scan_cleared_issues(state, fresh_findings, coverage, clean_dependencies=()):
             continue
         result.append(issue["id"])
     return result
+
+
+def deferred_cycle_issues(state, fresh_findings):
+    """Record positive evidence of a deferred (not eliminated) original cycle."""
+    latest = (state.get("validation_results") or [{}])[-1]
+    if (latest.get("passed") is not True or latest.get("tests_executed") is not True
+            or latest.get("suite_failed") or latest.get("build_failed")
+            or latest.get("infrastructure_error") or state.get("scanners_failed")):
+        return []
+    applied = {(str(p.get("patch_id")), p.get("file")) for p in state.get("patches", [])
+               if p.get("applied") is True and not p.get("excluded_from_validation")}
+    eligible = {str(p.get("issue_id")) for p in state.get("repair_plan", [])
+                if p.get("status") != "rejected" and
+                (p.get("risk_level") != "high-risk" or p.get("status") == "approved")}
+    failed = {str(i) for key in ("unplanned_issue_ids", "unresolvable_fixes") for i in state.get(key, [])}
+    failed.update(str(i) for i in latest.get("failed_issue_ids", []))
+    eager, deferred = set(), set()
+    for finding in fresh_findings:
+        for record in _records(finding):
+            if record.get("tool") == "circular_dep_checker":
+                eager.add(_finding_identity(record))
+            elif record.get("tool") == "deferred_cycle_checker":
+                message = record.get("issue", "")
+                if not message.startswith("Deferred dependency cycle: "):
+                    continue
+                cycle = message.split(". No direct eager-import cycle", 1)[0]
+                deferred.add(_finding_identity({**record, "tool": "circular_dep_checker",
+                                               "issue": cycle.replace("Deferred dependency cycle:", "Circular dependency detected:", 1)}))
+    result = []
+    for issue in state.get("investigated_issues", []):
+        original = issue.get("original_finding") or {}
+        key = _finding_identity(original)
+        identifier = str(issue.get("id"))
+        if (key and key[0] == "circular-import" and key in deferred and key not in eager
+                and identifier in eligible and identifier not in failed
+                and (identifier, original.get("file")) in applied
+                and issue.get("remediation_mode") != "manual_review"
+                and original.get("remediation_mode") != "manual_review"):
+            result.append(issue["id"])
+    return result

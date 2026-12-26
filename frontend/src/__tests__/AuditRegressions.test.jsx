@@ -282,3 +282,24 @@ it('shows scan-cleared findings independently of unresolved security and refuses
   rerender(<FindingsPanel state={{...state, security_verification_pending: true}} />);
   expect(screen.queryByText('Cleared scanner finding')).toBeNull();
 });
+
+it('reports a deferred cycle as review-required, never scan-cleared, and invalidates stale evidence', () => {
+  const state = {
+    status: 'NEEDS_REVIEW', security_verified: true, material_files: ['a.py'],
+    scan_cleared_issue_ids: [], deferred_cycle_issue_ids: [1],
+    investigated_issues: [{id: 1, description: 'Circular dependency', severity: 'high',
+      original_finding: {file: 'a.py', category: 'dependency'}}],
+    patches: [{patch_id: 1, applied: true}],
+    validation_results: [{passed: true, tests_executed: true}]
+  };
+  const {rerender} = render(<FindingsPanel state={state} />);
+  fireEvent.change(screen.getByRole('combobox', {name: 'Filter status'}), {target: {value: 'needs review'}});
+  expect(screen.getByText('Circular dependency')).toBeTruthy();
+  expect(screen.getByTitle(/structural dependency cycle remains/)).toBeTruthy();
+  fireEvent.change(screen.getByRole('combobox', {name: 'Filter status'}), {target: {value: 'scan cleared'}});
+  expect(screen.queryByText('Circular dependency')).toBeNull();
+  fireEvent.change(screen.getByRole('combobox', {name: 'Filter status'}), {target: {value: 'deferred cycle'}});
+  expect(screen.getByText('Circular dependency')).toBeTruthy();
+  rerender(<FindingsPanel state={{...state, security_verification_pending: true}} />);
+  expect(screen.queryByText('Circular dependency')).toBeNull();
+});

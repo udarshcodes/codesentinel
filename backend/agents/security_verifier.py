@@ -2,7 +2,7 @@ from models.pipeline_state import PipelineState
 from agents.static_analysis import agent_static_analysis
 import os
 from tools.pipeline_outcome import requires_manual_review, invalidated_security_evidence
-from tools.finding_verification import scan_cleared_issues
+from tools.finding_verification import scan_cleared_issues, deferred_cycle_issues
 
 
 def _manual_security_diagnostics(state, residuals):
@@ -66,7 +66,7 @@ async def agent_security_verifier(state: PipelineState):
     if not modified_files:
         manual = _manual_security_diagnostics(state, [])
         return {"security_verification_pending": False, "security_verified": not manual, "security_retry_context": manual, "security_retryable": False,
-                "security_retry_issue_ids": [], "scan_cleared_issue_ids": [], "security_infrastructure_error": False}
+                "security_retry_issue_ids": [], "scan_cleared_issue_ids": [], "deferred_cycle_issue_ids": [], "security_infrastructure_error": False}
 
     # Re-run full static analysis to get all findings
     new_analysis_state = {**state, "_collect_scan_coverage": True}
@@ -135,6 +135,7 @@ async def agent_security_verifier(state: PipelineState):
     cleared_ids = [] if infrastructure_error else scan_cleared_issues(
         state, new_findings + still_vulnerable,
         new_analysis_result.get("scan_file_coverage", {}), clean_dependencies)
+    deferred_ids = [] if infrastructure_error else deferred_cycle_issues(state, new_findings)
     if still_vulnerable or infrastructure_error:
         # Retry only an eligible, concrete issue (same rule and path, or
         # same package). Unplanned or ambiguous residuals remain for review.
@@ -176,7 +177,7 @@ async def agent_security_verifier(state: PipelineState):
         return {
             "security_verification_pending": False,
             "security_verified": False,
-            "scan_cleared_issue_ids": cleared_ids,
+            "scan_cleared_issue_ids": cleared_ids, "deferred_cycle_issue_ids": deferred_ids,
             "security_retryable": bool(retry_ids),
             "security_retry_issue_ids": retry_ids,
             "security_retry_context": still_vulnerable,
@@ -184,5 +185,5 @@ async def agent_security_verifier(state: PipelineState):
             "security_infrastructure_error": infrastructure_error,
         }
 
-    return {"security_verification_pending": False, "security_verified": True, "scan_cleared_issue_ids": cleared_ids, "security_retry_context": [], "security_retryable": False,
+    return {"security_verification_pending": False, "security_verified": True, "scan_cleared_issue_ids": cleared_ids, "deferred_cycle_issue_ids": deferred_ids, "security_retry_context": [], "security_retryable": False,
                 "security_retry_issue_ids": [], "security_infrastructure_error": False}
