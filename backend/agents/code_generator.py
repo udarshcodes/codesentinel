@@ -10,7 +10,7 @@ from tools.context_pruner import extract_function_context
 from tools.safe_repo import safe_path_exists
 from tools.safe_path import open_safe
 from tools.remediations import introduces_legacy_ast_api
-from tools.contract_repairs import (native_echo_patch, js_contract_patch, python_arithmetic_patch, introduces_destructive_dom_clear,
+from tools.contract_repairs import (native_echo_patch, js_contract_patch, python_arithmetic_patch, python_missing_method_call_patch, introduces_destructive_dom_clear,
                                     introduces_scanner_suppression)
 from tools.repair_scope import apply_scoped_patch, repair_scope_guard
 
@@ -202,7 +202,13 @@ Current file content:
             finding = issue.get("original_finding", {})
             fixed_content = request_timeout_patch(file_content, finding.get("line")) if finding.get("rule") == "B113" else None
             if not fixed_content and target_file.endswith(".py"):
-                fixed_content = native_echo_patch(file_content, finding) or python_arithmetic_patch(file_content, finding)
+                from tools.role_policy import role_policy_candidate
+                recognized, role_patch, _ = role_policy_candidate(file_content, finding)
+                if recognized and not role_patch:
+                    new_patches.append({"patch_id": issue_id, "file": target_file, "applied": False,
+                                        "error": "Role policy requires explicit positive and negative test evidence and manual policy review."})
+                    continue
+                fixed_content = role_patch or native_echo_patch(file_content, finding) or python_arithmetic_patch(file_content, finding) or python_missing_method_call_patch(file_content, finding)
             if not fixed_content and target_file.endswith((".js", ".mjs", ".cjs")):
                 fixed_content = js_contract_patch(file_content, finding)
             if not fixed_content and finding.get("tool") == "ast_perf_checker":

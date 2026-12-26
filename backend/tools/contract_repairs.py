@@ -305,3 +305,50 @@ def python_arithmetic_patch(source, finding):
         # Parameter replacement is literal, and the source block is unique.
         matches.append(_patch(source, old, re.sub(r"\bARG\b", lambda _: arg, new)))
     return matches[0] if len(matches) == 1 else None
+
+
+def python_missing_method_call_patch(source, finding):
+    """Restore a missing str.strip() call only with direct literal assertion evidence."""
+    evidence = finding.get("test_evidence") or {}
+    if evidence.get("suite") != "Python" or not evidence.get("symbol"):
+        return None
+    symbol = evidence["symbol"]
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.name != symbol or fn.decorator_list:
+            continue
+        args = fn.args
+        if len(args.posonlyargs + args.args) != 1 or args.kwonlyargs or args.vararg or args.kwarg:
+            continue
+        arg = (args.posonlyargs + args.args)[0].arg
+        if len(fn.body) != 1 or not isinstance(fn.body[0], ast.Return):
+            continue
+        expr = fn.body[0].value
+        if not isinstance(expr, ast.Attribute) or expr.attr != "strip" or not isinstance(expr.value, ast.Name) or expr.value.id != arg:
+            continue
+        for test in evidence.get("tests", []):
+            try:
+                code = ast.parse(test.get("source") or "")
+            except SyntaxError:
+                continue
+            for node in code.body:
+                if not isinstance(node, ast.FunctionDef):
+                    continue
+                for statement in node.body:
+                    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+                        continue
+                    check = statement.value
+                    if not isinstance(check.func, ast.Attribute) or check.func.attr != "assertEqual" or len(check.args) != 2 or check.keywords:
+                        continue
+                    call, expected = check.args
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == symbol
+                            and len(call.args) == 1 and not call.keywords
+                            and isinstance(call.args[0], ast.Constant) and type(call.args[0].value) is str
+                            and isinstance(expected, ast.Constant) and type(expected.value) is str
+                            and expected.value == call.args[0].value.strip()):
+                        old = ast.get_source_segment(source, expr)
+                        return _patch(source, old, old + "()") if old else None
+    return None

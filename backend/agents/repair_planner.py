@@ -166,6 +166,26 @@ Return ONLY valid JSON array:
         canonical = {"issue_id": fix["issue_id"], "issue_summary": fix.get("issue_summary", ""),
                      "proposed_action": fix["proposed_action"], "reasoning": fix.get("reasoning", ""),
                      "risk_level": risk_level, "status": "pending"}
+        # Show the actual restrictive candidate before the reviewer approves it;
+        # the model cannot choose roles that are absent from the mapped evidence.
+        original = issues_by_id.get(issue_id, {}).get("original_finding") or {}
+        if original.get("file", "").endswith(".py") and original.get("test_evidence"):
+            from tools.role_policy import role_policy_candidate
+            from tools.safe_repo import safe_read_text
+            try:
+                source = safe_read_text(state.get("repo_local_path", ""), original["file"], max_bytes=256000)
+                recognized, _, roles = role_policy_candidate(source, original)
+                if recognized:
+                    canonical["risk_level"] = "high-risk"
+                    canonical["role_policy_roles"] = roles
+                    canonical["proposed_action"] = (
+                        "Restrict access to the roles explicitly permitted by existing tests: "
+                        + json.dumps(roles) + ". Deny all other roles. Confirm this restrictive policy before approving."
+                        if roles else "Role policy is ambiguous; manual review is required before changing authorization."
+                    )
+                    canonical["reasoning"] = "Positive and negative assertions constrain the candidate; tests do not establish the complete policy."
+            except (OSError, ValueError, TypeError):
+                pass
         canonical["fix_id"] = hashlib.sha256(issue_id.encode()).hexdigest()[:16]
         unique[issue_id] = canonical
     repair_plan = list(unique.values())

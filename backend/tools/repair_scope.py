@@ -83,6 +83,13 @@ def apply_scoped_patch(apply_patch, state, patch_text, repo, path, issue_id=None
                for plan in state.get("repair_plan", [])):
             return {"success": False, "stderr": "Repair requires approval: this patch is not authorized."}
     guard = repair_scope_guard(state, path)
+    from tools.role_policy import role_policy_guard
+    role_guard = role_policy_guard(state, path, issue_id, repo)
+    if role_guard is not None:
+        protected = guard
+        def combined(before, after):
+            return (protected(before, after) if protected else None) or role_guard(before, after)
+        guard = combined
     if guard is None:
         return apply_patch(patch_text, repo, path)
     return apply_patch(patch_text, repo, path, change_guard=guard)
