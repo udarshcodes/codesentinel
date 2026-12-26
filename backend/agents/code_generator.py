@@ -61,10 +61,19 @@ async def agent_code_generator(state: PipelineState):
         return {
             "patches": patches,
             "pr_error": "Repair plan was rejected by a human reviewer.",
+            "code_generation_deferred": False,
         }
 
+    # Scope protection deliberately blocks ambiguous edits to a file that still
+    # contains an unapproved high-risk finding. Finish the approval sequence
+    # before proposing any edits instead of consuming retries on that guard.
+    if any(plan.get("risk_level") == "high-risk" and plan.get("status") == "pending"
+           for plan in repair_plan):
+        print("[CodeGenerator] Waiting for remaining high-risk approvals; no patches attempted.")
+        return {"patches": patches, "code_generation_deferred": True}
+
     if not repair_plan or not GROQ_API_KEYS:
-        return {"patches": patches}
+        return {"patches": patches, "code_generation_deferred": False}
 
     new_patches = []
 
@@ -370,6 +379,7 @@ Current file content:
                 lock_errors.append(manifest)
     result = {
         "patches": list(patches) + new_patches,
+        "code_generation_deferred": False,
         "touched_symbols": touched_symbols,
         "manifest_originals": originals,
     }

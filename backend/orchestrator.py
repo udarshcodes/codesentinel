@@ -149,6 +149,11 @@ def get_entry_node(state: PipelineState) -> str:
     # checkpoint still exists. Resume generation for the newly approved repair,
     # rather than silently jumping to validation without attempting it.
     if last_node == "code_generator":
+        if state.get("code_generation_deferred") or any(
+            f.get("risk_level") == "high-risk" and f.get("status") == "pending"
+            for f in state.get("repair_plan", [])
+        ):
+            return "code_generator"
         attempted = {str(p.get("patch_id")) for p in state.get("patches", []) if isinstance(p, dict)}
         if any(f.get("risk_level") == "high-risk" and f.get("status") == "approved"
                and str(f.get("issue_id")) not in attempted for f in state.get("repair_plan", [])):

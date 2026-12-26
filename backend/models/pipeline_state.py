@@ -19,6 +19,7 @@ class PipelineState(TypedDict, total=False):
     repair_plan: list
     unplanned_issue_ids: NotRequired[list]
     patches: list
+    code_generation_deferred: NotRequired[bool]
     manifest_originals: NotRequired[dict]
     dependency_blocked_files: NotRequired[list]
     material_files: NotRequired[list]

@@ -16,14 +16,18 @@ from tools.pipeline_outcome import pipeline_outcome
 
 
 @pytest.mark.asyncio
-async def test_planner_pause_persists_valid_state_before_approval_event(monkeypatch):
+@pytest.mark.parametrize("node_name", ["repair_planner", "code_generator"])
+async def test_planner_pause_persists_valid_state_before_approval_event(monkeypatch, node_name):
     import worker
     snapshots = []
     events = []
     fixes = [{"fix_id": "fix1", "issue_id": 0, "risk_level": "high-risk", "status": "pending"}]
 
     async def graph(state):
-        yield {"repair_planner": {"repair_plan": fixes, "awaiting_approval": True, "approval_decision": None}}
+        update = {"repair_plan": fixes, "awaiting_approval": True, "approval_decision": None}
+        if node_name == "code_generator":
+            update.update({"code_generation_deferred": True, "patches": []})
+        yield {node_name: update}
         pytest.fail("Graph advanced before approval")
 
     async def persist(path, payload):
@@ -55,7 +59,13 @@ async def test_planner_pause_persists_valid_state_before_approval_event(monkeypa
     await worker.run_worker()
     assert [status for status, _ in snapshots] == ["RUNNING", "WAITING_FOR_APPROVAL"]
     assert snapshots[-1][1]["approval_payload"]["fix_id"] == "fix1"
-    assert events[-2:] == ["agent_complete", "approval_required"]
+    if node_name == "repair_planner":
+        assert events[-2:] == ["agent_complete", "approval_required"]
+    else:
+        assert events[-1] == "approval_required"
+        assert "agent_complete" not in events
+        assert snapshots[-1][1]["code_generation_deferred"] is True
+        assert snapshots[-1][1].get("last_completed_node") != "code_generator"
 
 
 @pytest.mark.asyncio
@@ -79,6 +89,21 @@ def test_second_approved_fix_resumes_generation_then_validation():
         "patches": [{"patch_id": 0, "applied": True}]}
     assert get_entry_node(state) == "code_generator"
     state["patches"].append({"patch_id": 1, "applied": True})
+    assert get_entry_node(state) == "validator"
+
+
+def test_deferred_generation_resumes_even_if_previously_approved_repairs_were_attempted():
+    state = {"last_completed_node": "code_generator", "repair_plan": [
+        {"issue_id": 0, "risk_level": "high-risk", "status": "approved"},
+        {"issue_id": 1, "risk_level": "high-risk", "status": "pending"},
+        {"issue_id": 2, "risk_level": "low-risk", "status": "approved"}],
+        "patches": [{"patch_id": 0, "applied": True}]}
+    assert get_entry_node(state) == "code_generator"
+    state["code_generation_deferred"] = True
+    state["repair_plan"][1]["status"] = "approved"
+    state["patches"].append({"patch_id": 1, "applied": True})
+    assert get_entry_node(state) == "code_generator"
+    state["code_generation_deferred"] = False
     assert get_entry_node(state) == "validator"
 
 
