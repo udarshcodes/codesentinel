@@ -84,7 +84,9 @@ async def agent_code_generator(state: PipelineState):
                 ):
                     failed_issue_ids.add(i.get("id"))
 
-    # We always retry if it's the first time or if the issue explicitly failed or was never patched
+    # A resumed approval cycle should not regenerate previously attempted repairs.
+    # Retry only when validation/security explicitly attributes a failure.
+    failed_ids = {str(i) for i in failed_issue_ids}
     for plan in repair_plan:
         # Approval is per fix, never per plan. Even a resumed worker must not
         # generate or apply a pending or rejected high-risk repair.
@@ -95,20 +97,16 @@ async def agent_code_generator(state: PipelineState):
         issue_id = plan.get("issue_id")
         if security_retry_context and issue_id in state.get("unresolvable_fixes", []):
             continue
-        if security_retry_context and "security_retry_issue_ids" in state and issue_id not in failed_issue_ids:
+        if security_retry_context and "security_retry_issue_ids" in state and str(issue_id) not in failed_ids:
             continue  # Do not retry unrelated historical rejections during security repair.
 
-        # Check if already patched successfully in previous attempts
+        # Check the most recent attempt, including rejected proposals.
         existing_patch = next(
-            (p for p in reversed(patches) if p.get("patch_id") == issue_id), None
+            (p for p in reversed(patches) if str(p.get("patch_id")) == str(issue_id)), None
         )
-        if existing_patch and existing_patch.get("applied"):
-            # It was applied. Did it fail validation or security?
-            if issue_id not in failed_issue_ids and not touched_symbols.get(
-                issue_id, touched_symbols.get(str(issue_id), {})
-            ).get("last_failure_reason"):
-                print(f"[CodeGenerator] Skipping already patched issue {issue_id}")
-                continue
+        if existing_patch and str(issue_id) not in failed_ids:
+            print(f"[CodeGenerator] Skipping already attempted issue {issue_id}; no new validation failure.")
+            continue
 
         issue = next((i for i in investigated_issues if i.get("id") == issue_id), {})
         if issue.get("remediation_mode") == "manual_review":

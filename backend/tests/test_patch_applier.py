@@ -92,5 +92,36 @@ class TestApplyPatchEdgeCases(unittest.TestCase):
             self.assertIsInstance(result, dict)
 
 
+
+class TestPatchAnchorSafety(unittest.TestCase):
+    def test_rejects_empty_ambiguous_and_malformed_blocks_atomically(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as repo:
+            path = Path(repo, "sample.js")
+            baseline = "const x = 1;\nconst y = 2;\nconst x = 1;\n"
+            for candidate in (
+                "<<<SEARCH>>>\n\n<<<REPLACE>>>\n// inserted",
+                "<<<SEARCH>>>\nconst x = 1;\n<<<REPLACE>>>\nconst x = 3;",
+                "<<<SEARCH>>>\nconst y = 2;\n<<<REPLACE>>>\nconst y = 3;\n<<<SEARCH>>>\nmalformed",
+            ):
+                path.write_text(baseline)
+                self.assertFalse(apply_patch(candidate, repo, path.name)["success"])
+                self.assertEqual(path.read_text(), baseline)
+
+    def test_whitespace_fallback_only_matches_complete_unique_lines(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as repo:
+            path = Path(repo, "sample.js")
+            baseline = "const a = 1;  \nconst b = 2;\n"
+            path.write_text(baseline)
+            candidate = "<<<SEARCH>>>\nconst a = 1;\nconst b = 2;\n<<<REPLACE>>>\nconst a = 3;"
+            self.assertTrue(apply_patch(candidate, repo, path.name)["success"])
+            self.assertEqual(path.read_text(), "const a = 3;\n")
+            path.write_text(baseline)
+            candidate = "<<<SEARCH>>>\na = 1;\nconst b = 2;\n<<<REPLACE>>>\nconst a = 3;"
+            self.assertFalse(apply_patch(candidate, repo, path.name)["success"])
+            self.assertEqual(path.read_text(), baseline)
+
+
 if __name__ == "__main__":
     unittest.main()
