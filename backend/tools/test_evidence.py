@@ -34,6 +34,39 @@ def has_python_tests(repo):
     return False
 
 
+def node_manifest_paths(repo):
+    """Discover standalone Node projects consistently, including nested apps.
+
+    Ignore dependency caches, generated output and test fixture directories.
+    Retain the historical root/frontend/backend ordering for existing reports.
+    Other manifests are considered when they configure checks or have a lock.
+    """
+    import json
+    from tools.safe_repo import safe_path_exists
+    conventional = ("frontend/package.json", "backend/package.json", "package.json")
+    found = [path for path in conventional if safe_path_exists(repo, path)]
+    additional = []
+    for index, (root, dirs, files, _) in enumerate(safe_walk(repo)):
+        if index >= 5000:
+            break
+        dirs[:] = sorted(d for d in dirs if d not in _IGNORED | {"fixtures", "__fixtures__", "testdata"} and not d.startswith("."))
+        if "package.json" not in files:
+            continue
+        path = os.path.relpath(os.path.join(root, "package.json"), repo).replace(os.sep, "/")
+        if path in found:
+            continue
+        if "package-lock.json" in files:
+            additional.append(path)
+            continue
+        try:
+            scripts = json.loads(safe_read_text(repo, path, max_bytes=256_000)).get("scripts", {})
+            if isinstance(scripts, dict) and any(scripts.get(name) for name in ("test", "build", "lint")):
+                additional.append(path)
+        except (ValueError, OSError, AttributeError):
+            continue
+    return found + sorted(additional)
+
+
 def _parse(repo, path):
     try:
         text = safe_read_text(repo, path, max_bytes=256_000)
@@ -509,15 +542,14 @@ def collect_baseline_evidence(repo, findings, notes):
     from tools.project_dependencies import prepare_python_dependencies
     from tools.node_dependencies import prepare_node_dependencies
     from tools.sandbox_runner import run_sandboxed_subprocess
+    from tools.test_suite_status import classify_test_suite_status
 
     if not repo or not os.path.isdir(repo):
         return {}
     suites = []
     if has_python_tests(repo):
         suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no", "-p", "no:cacheprovider"], repo, prepare_python_dependencies))
-    for path in ("frontend/package.json", "backend/package.json", "package.json"):
-        if not safe_path_exists(repo, path):
-            continue
+    for path in node_manifest_paths(repo):
         try:
             script = json.loads(_read(repo, path)).get("scripts", {}).get("test", "")
             if script and 'echo "Error: no test specified"' not in script:
@@ -534,6 +566,7 @@ def collect_baseline_evidence(repo, findings, notes):
     updated = list(findings)
     notes = list(notes)
     statuses = []
+    suite_statuses = []
     for label, command, cwd, prepare in suites:
         status = "UNAVAILABLE"
         try:
@@ -544,20 +577,17 @@ def collect_baseline_evidence(repo, findings, notes):
             else:
                 result = run_sandboxed_subprocess(command, cwd=cwd, timeout=90, read_only_repo=True, max_output_bytes=1_000_000)
                 logs = result.get("stdout", "") + "\n" + result.get("stderr", "")
-                status = result.get("status", "UNAVAILABLE")
-                if label.startswith("Java (") and result.get("returncode") == 127:
-                    status = "UNAVAILABLE"
+                status = classify_test_suite_status(label, result)
                 if status == "FAILED":
-                    if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", logs):
-                        status = "UNAVAILABLE"
-                    else:
-                        updated = enrich_findings(repo, updated, logs, suite=label)
-                        mapped = len(suite_failure_targets(repo, logs, suite=label))
-                        notes.append(f"{label} baseline tests failed; {mapped} implementation symbols have mapped test evidence. Unmapped failures require validation review.")
-                        if not mapped:
-                            notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(logs.strip(), 1200) or 'No test output was captured.'}")
+                    updated = enrich_findings(repo, updated, logs, suite=label)
+                    mapped = len(suite_failure_targets(repo, logs, suite=label))
+                    notes.append(f"{label} baseline tests failed; {mapped} implementation symbols have mapped test evidence. Unmapped failures require validation review.")
+                    if not mapped:
+                        notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(logs.strip(), 1200) or 'No test output was captured.'}")
                 if status == "SUCCESS":
                     notes.append(f"{label} baseline test command succeeded; final validation still runs all recognized suites.")
+                elif status in {"NO_TESTS", "SKIPPED"}:
+                    notes.append(f"{label} baseline runner reported no executed passing tests ({status}); no baseline pass is claimed.")
                 elif status != "FAILED":
                     status = "UNAVAILABLE"
                     notes.append(f"{label} baseline test execution was unavailable or timed out; no baseline pass is claimed.")
@@ -566,8 +596,10 @@ def collect_baseline_evidence(repo, findings, notes):
             status = "UNAVAILABLE"
             notes.append(f"{label} baseline test execution could not be completed.")
         statuses.append(status)
-    return {"static_findings": updated, "scanner_notes": notes,
-            "baseline_test_status": "FAILED" if "FAILED" in statuses else "UNAVAILABLE" if "UNAVAILABLE" in statuses else "SUCCESS"}
+        suite_statuses.append({"name": label, "status": status})
+    return {"static_findings": updated, "scanner_notes": notes, "baseline_test_suites": suite_statuses,
+            "baseline_test_status": ("FAILED" if "FAILED" in statuses else "UNAVAILABLE" if "UNAVAILABLE" in statuses
+                                     else "SKIPPED" if "SKIPPED" in statuses else "SUCCESS" if "SUCCESS" in statuses else "NO_TESTS")}
 
 
 def bounded_diagnostics(logs, limit=6000):

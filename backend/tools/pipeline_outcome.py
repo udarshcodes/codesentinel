@@ -20,7 +20,7 @@ def pipeline_outcome(state):
         return 'NEEDS_REVIEW'
     patches = state.get('patches') or []
     if not patches:
-        return 'NEEDS_REVIEW' if state.get('repair_plan') or state.get('baseline_test_status') in {'FAILED', 'UNAVAILABLE'} else 'COMPLETED'
+        return 'NEEDS_REVIEW' if state.get('repair_plan') or state.get('baseline_test_status') in {'FAILED', 'UNAVAILABLE', 'SKIPPED'} else 'COMPLETED'
     latest = (state.get('validation_results') or [{}])[-1]
     if (latest.get('passed') is not True or latest.get('tests_executed') is not True
             or latest.get('infrastructure_error') or latest.get('suite_failed') or latest.get('build_failed')

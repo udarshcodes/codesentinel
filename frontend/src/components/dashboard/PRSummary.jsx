@@ -222,7 +222,7 @@ export default function PRSummary({ state }) {
               <summary className="cursor-pointer text-sm flex items-center justify-between gap-4">
                 <span>{suite.name}</span>
                 <span className={suite.status === 'SUCCESS' ? 'text-status-success' : 'text-status-warning'}>
-                  {suite.status === 'SUCCESS' ? 'Passed' : suite.status === 'NO_TESTS' ? 'No tests found' : suite.status}
+                  {suite.status === 'SUCCESS' ? 'Passed' : suite.status === 'NO_TESTS' ? 'No tests found' : suite.status === 'SKIPPED' ? 'No tests passed (skipped)' : suite.status}
                 </span>
               </summary>
               {suite.logs && <pre className="text-xs whitespace-pre-wrap break-words mt-3 max-h-64 overflow-auto">{suite.logs}</pre>}
