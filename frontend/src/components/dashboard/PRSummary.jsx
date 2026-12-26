@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import ConfidenceScore from './ConfidenceScore'
-import { hasManualSecurityReview, requiresManualReview } from '../../utils/findingStatus'
+import { hasManualSecurityReview, requiresManualReview, postRepairReviewIds } from '../../utils/findingStatus'
 import { isNoRepairOutcome } from '../../utils/pipelineProgress'
 import { credentialStore } from '../../services/credentialStore'
 import { CheckCircle2, XCircle, GitPullRequest, AlertTriangle, ShieldCheck, Beaker, RefreshCw } from 'lucide-react'
@@ -38,9 +38,10 @@ export default function PRSummary({ state }) {
   
   const manualBlockers = (state.investigated_issues || []).filter(requiresManualReview);
   const advisories = (state.investigated_issues || []).filter(issue => issue.remediation_mode === 'manual_review' && !requiresManualReview(issue));
+  const {deferred, fallback} = postRepairReviewIds(state);
   const manualSecurity = hasManualSecurityReview(state);
   const securityVerified = state.security_verified === true && !manualSecurity;
-  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0 || unplanned.length > 0 || manualBlockers.length > 0;
+  const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0 || unplanned.length > 0 || manualBlockers.length > 0 || deferred.size > 0 || fallback.size > 0;
   const noAutomaticChanges = isNoRepairOutcome(state);
   const noPublishableChanges = !pr_url && /^No valid code changes/i.test(pr_error || '');
   const publicationNotNeeded = noAutomaticChanges || noPublishableChanges;
@@ -162,8 +163,16 @@ export default function PRSummary({ state }) {
             <div className="text-muted-foreground">Advisory Findings:</div>
             <div className="font-medium text-foreground">{advisories.length}</div>
             {manualBlockers.length > 0 && <>
-              <div className="text-muted-foreground">Blocking Manual Reviews:</div>
+              <div className="text-muted-foreground">Blocking Manual Reviews (Plan):</div>
               <div className="font-medium text-status-warning">{manualBlockers.length}</div>
+            </>}
+            {deferred.size > 0 && <>
+              <div className="text-muted-foreground">Deferred Cycle Findings:</div>
+              <div className="font-medium text-status-warning">{deferred.size}</div>
+            </>}
+            {fallback.size > 0 && <>
+              <div className="text-muted-foreground">Batch Fallback Findings:</div>
+              <div className="font-medium text-status-warning">{fallback.size}</div>
             </>}
             
             <div className="text-muted-foreground">Patch Attempts:</div>
@@ -247,7 +256,7 @@ export default function PRSummary({ state }) {
 
       {!state.security_verification_pending && state.security_retry_context?.length > 0 && (
         <details open className="bg-background rounded-xl p-6 border border-border mb-6">
-          <summary className="cursor-pointer font-medium">Security verification diagnostics ({state.security_retry_context.length})</summary>
+          <summary className="cursor-pointer font-medium">Post-repair verification diagnostics ({state.security_retry_context.length} entries)</summary>
           <ul className="mt-3 space-y-3">
             {state.security_retry_context.map((item, index) => (
               <li key={index} className="text-sm border-t border-border pt-3 break-words">

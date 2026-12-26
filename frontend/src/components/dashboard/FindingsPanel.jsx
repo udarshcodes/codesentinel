@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react'
-import { normalizeSeverity, requiresManualReview } from '../../utils/findingStatus'
+import { normalizeSeverity, requiresManualReview, postRepairReviewIds, reviewStatuses } from '../../utils/findingStatus'
 import { ShieldAlert, FileCode2, ChevronDown, ChevronRight, CheckCircle2, AlertCircle, Search } from 'lucide-react'
 
 function normalizeCategory(category = 'Code Quality') {
@@ -30,6 +30,7 @@ export default function FindingsPanel({ state }) {
 
   const allIssues = useMemo(() => {
     let issues = []
+    const {deferred, fallback} = postRepairReviewIds(state)
     
     const resolveStatus = (issueId, initialStatus, finding) => {
       if (!issueId && issueId !== 0) return initialStatus
@@ -40,10 +41,10 @@ export default function FindingsPanel({ state }) {
         if (!evidence.applied) return 'Rejected'
         if (!evidence.validationRan) return 'Applied'
         const material = !Array.isArray(state.material_files) || state.material_files.includes(finding?.file)
+        if (fallback.has(String(issueId))) return 'Batch Fallback'
+        if (deferred.has(String(issueId))) return 'Deferred Cycle'
         if (evidence.validationPassed && material && !state.security_verification_pending && !state.scanners_failed && !state.security_infrastructure_error &&
           state.scan_cleared_issue_ids?.some(id => String(id) === String(issueId))) return 'Scan Cleared'
-        if (evidence.validationPassed && material && !state.security_verification_pending && !state.scanners_failed && !state.security_infrastructure_error &&
-          state.deferred_cycle_issue_ids?.some(id => String(id) === String(issueId))) return 'Deferred Cycle'
         // Retain historical reports, but new reports must carry finding-level evidence.
         if (!Array.isArray(state.scan_cleared_issue_ids) && evidence.validationPassed && material && !state.security_verification_pending &&
           state.security_verified === true && !state.scanners_failed) return 'Fixed'
@@ -141,7 +142,7 @@ export default function FindingsPanel({ state }) {
     return allIssues.filter(issue => {
       const matchSeverity = filterSeverity === 'all' || issue.severity === filterSeverity || (filterSeverity === 'high' && issue.severity === 'critical');
       const matchCategory = filterCategory === 'all' || issue.category.toLowerCase() === filterCategory.toLowerCase();
-      const matchStatus = filterStatus === 'all' || issue.status.toLowerCase() === filterStatus.toLowerCase() || (filterStatus === 'needs review' && issue.status === 'Deferred Cycle');
+      const matchStatus = filterStatus === 'all' || issue.status.toLowerCase() === filterStatus.toLowerCase() || (filterStatus === 'needs review' && reviewStatuses.includes(issue.status));
       const matchSearch = searchQuery === '' || 
         issue.title.toLowerCase().includes(searchQuery.toLowerCase()) || 
         issue.file.toLowerCase().includes(searchQuery.toLowerCase());
@@ -160,7 +161,7 @@ export default function FindingsPanel({ state }) {
     unrated: allIssues.filter(i => i.severity === 'unrated').length,
     resolved: allIssues.filter(i => ['Fixed', 'Scan Cleared'].includes(i.status)).length,
     tested: allIssues.filter(i => i.status === 'Tests Passed').length,
-    review: allIssues.filter(i => ['Needs Review', 'Deferred Cycle'].includes(i.status)).length,
+    review: allIssues.filter(i => reviewStatuses.includes(i.status)).length,
     isRemediationCandidates: state.investigated_issues?.length > 0
   }
 
@@ -183,6 +184,7 @@ export default function FindingsPanel({ state }) {
     if (s === 'scan cleared') return <span title="The contributing scanners no longer report this finding and validation passed; this is not proof of complete security." className="flex items-center gap-1.5 text-sm font-medium text-status-success"><CheckCircle2 className="w-4 h-4"/> Scan Cleared</span>
     if (s === 'tests passed') return <span title="Mapped baseline test suite passed; independent security review may remain." className="flex items-center gap-1.5 text-sm font-medium text-status-success"><CheckCircle2 className="w-4 h-4"/> Tests Passed</span>
     if (s === 'deferred cycle') return <span title="Eager import cycle no longer detected; structural dependency cycle remains and requires review." className="flex items-center gap-1.5 text-sm font-medium text-status-warning"><AlertCircle className="w-4 h-4"/> Deferred Cycle</span>
+    if (s === 'batch fallback') return <span title="Mapped batch tests passed; original lookup fallback remains and requires performance review." className="flex items-center gap-1.5 text-sm font-medium text-status-warning"><AlertCircle className="w-4 h-4"/> Batch Fallback</span>
     if (s === 'needs review') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-warning"><AlertCircle className="w-4 h-4"/> Needs Review</span>
     if (s === 'rejected' || s === 'unresolved') return <span className="flex items-center gap-1.5 text-sm font-medium text-status-error"><div className="w-1.5 h-1.5 rounded-full bg-[#EF4444]"></div> {status}</span>
     return <span className="flex items-center gap-1.5 text-sm font-medium text-foreground"><div className="w-1.5 h-1.5 rounded-full bg-primary/50"></div> {status}</span>
@@ -277,6 +279,7 @@ export default function FindingsPanel({ state }) {
               <option value="tests passed">Tests Passed</option>
               <option value="needs review">Needs Review</option>
               <option value="deferred cycle">Deferred Cycle</option>
+              <option value="batch fallback">Batch Fallback</option>
               <option value="unresolved">Unresolved</option>
               <option value="rejected">Rejected</option>
             </select>

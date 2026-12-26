@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.batch_compatibility import js_batch_loading_patch, compatibility_residual
+from tools.batch_compatibility import js_batch_loading_patch, compatibility_residual, compatibility_residual_issue_id
 from tools.finding_verification import scan_cleared_issues
 from tools.patch_applier import apply_patch
 from tools.repair_scope import apply_scoped_patch
@@ -106,3 +106,25 @@ assert.equal(single, 5);
         self.assertFalse(compatibility_residual(self.state, residual))
         self.finding["test_evidence"]["tests"][0]["source"] = TEST.replace("assert.equal(calls, 1);", "")
         self.assertIsNone(js_batch_loading_patch(SOURCE, self.finding))
+
+    def test_maps_multiple_fallback_sites_to_issue_zero_and_rejects_ambiguous_or_failed_evidence(self):
+        self.state["investigated_issues"][0]["id"] = 0
+        self.state["repair_plan"][0]["issue_id"] = 0
+        candidate = js_batch_loading_patch(SOURCE, self.finding)
+        self.assertTrue(apply_scoped_patch(apply_patch, self.state, candidate, self.repo, "app.js", 0)["success"])
+        self.state["patches"].append({"patch_id": 0, "file": "app.js", "applied": True, "patch_text": candidate})
+        lines = [n for n, text in enumerate(self.path.read_text().splitlines(), 1)
+                 if "await db.findUnique" in text]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            residual = anchor_finding_symbols(self.repo, [{"file": "app.js", "line": line,
+                                                           "tool": "js_perf_checker"}])[0]
+            self.assertEqual(compatibility_residual_issue_id(self.state, residual), 0)
+            self.assertTrue(compatibility_residual(self.state, residual))
+        self.state["validation_results"][0]["failed_issue_ids"] = ["0"]
+        self.assertIsNone(compatibility_residual_issue_id(self.state, residual))
+        self.state["validation_results"][0]["failed_issue_ids"] = []
+        self.assertIsNone(compatibility_residual_issue_id({**self.state, "scanners_failed": True}, residual))
+        self.state["investigated_issues"].append({"id": 2, "original_finding": self.finding})
+        self.state["patches"].append({"patch_id": 2, "file": "app.js", "applied": True, "patch_text": candidate})
+        self.assertIsNone(compatibility_residual_issue_id(self.state, residual))

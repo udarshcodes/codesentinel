@@ -144,27 +144,35 @@ def batch_compatibility_guard(state, path, issue_id):
     return check
 
 
-def compatibility_residual(state, residual):
-    """Explain only residuals inside a verified, applied compatibility repair."""
+def compatibility_residual_issue_id(state, residual):
+    """Return the unique original issue ID for an evidenced fallback, or None."""
     if residual.get("tool") not in {"js_perf_checker", "ast_perf_checker"}:
-        return False
+        return None
     path = residual.get("file")
     line = residual.get("line")
     if not path or not isinstance(line, int):
-        return False
+        return None
     latest = (state.get("validation_results") or [{}])[-1]
     if (latest.get("passed") is not True or latest.get("tests_executed") is not True
-            or latest.get("suite_failed") or latest.get("build_failed") or latest.get("infrastructure_error")):
-        return False
+            or latest.get("suite_failed") or latest.get("build_failed") or latest.get("infrastructure_error")
+            or state.get("scanners_failed")):
+        return None
     suites = {s.get("name") for s in latest.get("test_suites", []) if s.get("status") == "SUCCESS"}
     from tools.safe_repo import safe_read_text
     try:
         source = safe_read_text(state["repo_local_path"], path, max_bytes=500001)
     except (KeyError, ValueError, OSError):
-        return False
+        return None
     if len(source) > 500000:
-        return False
+        return None
+    excluded = {str(i) for key in ("unplanned_issue_ids", "unresolvable_fixes")
+                for i in state.get(key, [])}
+    excluded.update(str(i) for i in latest.get("failed_issue_ids", []))
+    matches = {}
     for issue in state.get("investigated_issues", []):
+        identifier = issue.get("id")
+        if identifier is None or str(identifier) in excluded:
+            continue
         finding = issue.get("original_finding") or {}
         evidence = finding.get("test_evidence") or {}
         if (finding.get("file") != path or finding.get("tool") != residual.get("tool")
@@ -176,5 +184,10 @@ def compatibility_residual(state, residual):
                 continue
             scope = verified_scope(source, finding, record.get("patch_text"))
             if scope and scope[0] <= line <= scope[1]:
-                return True
-    return False
+                matches[str(identifier)] = identifier
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def compatibility_residual(state, residual):
+    """Compatibility predicate retained for callers that need only a boolean."""
+    return compatibility_residual_issue_id(state, residual) is not None

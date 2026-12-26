@@ -6,6 +6,7 @@ from tools.confidence_calc import calculate_pipeline_confidence
 from tools.subprocess_runner import run_isolated_subprocess
 from tools.pipeline_outcome import has_unresolved_advisories, requires_manual_review
 from tools.repair_scope import apply_scoped_patch
+from tools.verification_report import describe_post_repair_reviews
 
 
 async def agent_pr_author(state: PipelineState):
@@ -214,13 +215,7 @@ async def agent_pr_author(state: PipelineState):
                 }
 
             # 4. Open PR
-            if state.get("security_retry_context"):
-                unresolved = state.get("security_retry_context", [])
-                desc += "\n\n### ⚠️ Security Verification Diagnostics\nThe following residual findings or coverage gaps require review:\n"
-                for u in unresolved:
-                    label = {"scanner_failure": "Coverage incomplete", "manual_review": "Manual review required"}.get(u.get("kind"), u.get("severity", "Risk"))
-                    location = f" ({u['file']}:{u.get('line', '?')})" if u.get("file") else ""
-                    desc += f"- **{label}**{location}: {u.get('issue', str(u))}\n"
+            desc += describe_post_repair_reviews(state)
 
             pr_url = open_pull_request(
                 repo_name=github_data["repo_name"],
