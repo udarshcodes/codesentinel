@@ -231,7 +231,7 @@ it('separates blocking manual findings from advisories even when an old scan say
       {id:2, severity:'low', remediation_mode:'manual_review'}
     ], validation_results:[{passed:true,tests_executed:true}], security_verified:true}} />);
   expect(screen.getByText('Advisory Findings:').nextElementSibling.textContent).toBe('1');
-  expect(screen.getByText('Blocking Manual Reviews:').nextElementSibling.textContent).toBe('1');
+  expect(screen.getByText('Blocking Manual Reviews (Plan):').nextElementSibling.textContent).toBe('1');
   expect(screen.getByText('Scan passed; manual review required')).toBeTruthy();
   expect(screen.getByText('Draft Pull Request Created')).toBeTruthy();
 });
@@ -305,4 +305,37 @@ it('reports a deferred cycle as review-required, never scan-cleared, and invalid
   expect(screen.getByText('Circular dependency')).toBeTruthy();
   rerender(<FindingsPanel state={{...state, security_verification_pending: true}} />);
   expect(screen.queryByText('Circular dependency')).toBeNull();
+});
+
+it('links fallback diagnostics to unique original findings and keeps deferred cycles visible in the summary', () => {
+  const state = {
+    status: 'NEEDS_REVIEW', security_verified: false,
+    pr_url: 'https://github.com/example/repo/pull/1', material_files: ['a.py', 'b.js', 'c.py'],
+    scan_cleared_issue_ids: [0], deferred_cycle_issue_ids: [2],
+    investigated_issues: [
+      {id: 0, description: 'Python batch candidate', severity: 'high', original_finding: {file: 'a.py', category: 'performance'}},
+      {id: 1, description: 'JavaScript batch candidate', severity: 'high', original_finding: {file: 'b.js', category: 'performance'}},
+      {id: 2, description: 'Deferred import', severity: 'high', original_finding: {file: 'c.py', category: 'dependency'}},
+      {id: 3, description: 'Credential review', severity: 'high', remediation_mode: 'manual_review', original_finding: {file: 'c.py', category: 'security'}}
+    ],
+    patches: [0, 1, 2].map(patch_id => ({patch_id, applied: true})),
+    validation_results: [{passed: true, tests_executed: true}],
+    security_retry_context: [
+      {kind: 'compatibility_fallback', issue_id: 0, file: 'a.py', line: 8, issue: 'Legacy Python lookup'},
+      {kind: 'compatibility_fallback', issue_id: 1, file: 'b.js', line: 12, issue: 'Legacy JS lookup'},
+      {kind: 'compatibility_fallback', issue_id: 1, file: 'b.js', line: 18, issue: 'Missing JS row lookup'}
+    ]
+  };
+  const {rerender} = render(<><FindingsPanel state={state}/><PRSummary state={state}/></>);
+  expect(screen.getAllByTitle(/original lookup fallback remains/)).toHaveLength(2);
+  expect(screen.getByText('Batch Fallback Findings:').nextElementSibling.textContent).toBe('2');
+  expect(screen.getByText('Deferred Cycle Findings:').nextElementSibling.textContent).toBe('1');
+  expect(screen.getByText('Blocking Manual Reviews (Plan):').nextElementSibling.textContent).toBe('1');
+  fireEvent.change(screen.getByRole('combobox', {name: 'Filter status'}), {target: {value: 'batch fallback'}});
+  expect(screen.getByText('Python batch candidate')).toBeTruthy();
+  expect(screen.queryByText('Deferred import')).toBeNull();
+  rerender(<><FindingsPanel state={{...state, security_verification_pending: true}}/><PRSummary state={{...state, security_verification_pending: true}}/></>);
+  expect(screen.queryByText('Python batch candidate')).toBeNull();
+  expect(screen.queryByText('Batch Fallback Findings:')).toBeNull();
+  expect(screen.queryByText('Deferred Cycle Findings:')).toBeNull();
 });

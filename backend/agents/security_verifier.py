@@ -129,9 +129,10 @@ async def agent_security_verifier(state: PipelineState):
         if (abs_path in modified_files or str(finding.get("category", "")).lower() == "security"):
             # A skipped or dismissed security finding in an unchanged file is
             # still residual evidence. Do not allow an unrelated fix to hide it.
-            from tools.batch_compatibility import compatibility_residual
-            if compatibility_residual(state, finding):
-                finding = {**finding, "kind": "compatibility_fallback",
+            from tools.batch_compatibility import compatibility_residual_issue_id
+            fallback_id = None if infrastructure_error else compatibility_residual_issue_id(state, finding)
+            if fallback_id is not None:
+                finding = {**finding, "kind": "compatibility_fallback", "issue_id": fallback_id,
                            "issue": finding["issue"] + " Verified batch fast path retains the original adapter or missing-record fallback; residual query cost requires review."}
             still_vulnerable.append(finding)
 
