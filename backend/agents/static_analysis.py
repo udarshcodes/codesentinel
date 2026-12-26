@@ -572,40 +572,19 @@ async def agent_static_analysis(state: PipelineState):
 
     # 10. Memory Leak Detection — JS/TS (addEventListener without removeEventListener,
     #     setInterval without clearInterval)
-    _LEAK_PAIRS = [
-        ("addEventListener", "removeEventListener"),
-        ("setInterval", "clearInterval"),
-        ("setTimeout", "clearTimeout"),
-        (".on(", ".off("),
-    ]
+    from tools.resource_evidence import js_resource_findings, java_resource_findings
     for root, dirs, files, _ in safe_walk(repo_local_path):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
         for file in files:
-            if file.endswith((".js", ".ts", ".jsx", ".tsx")):
-                file_path = os.path.join(root, file)
+            if file.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")):
+                rel_path = os.path.relpath(os.path.join(root, file), repo_local_path).replace(os.sep, "/")
                 try:
-                    content = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000)
-                    covered("memory_leak_checker", os.path.relpath(file_path, repo_local_path).replace(os.sep, "/"), content)
-                    for add_call, remove_call in _LEAK_PAIRS:
-                        if add_call in content and remove_call not in content:
-                            # Find the line number of the first occurrence
-                            for i, line in enumerate(content.splitlines()):
-                                if add_call in line:
-                                    rel_path = os.path.relpath(
-                                        file_path, repo_local_path
-                                    ).replace("\\", "/")
-                                    findings.append(
-                                        {
-                                            "file": rel_path,
-                                            "issue": f"Potential memory leak: '{add_call}' found without matching '{remove_call}'. This can cause memory leaks if listeners/timers are not cleaned up.",
-                                            "tool": "memory_leak_checker",
-                                            "severity": "MEDIUM",
-                                            "line": i + 1,
-                                            "category": "performance",
-                                        }
-                                    )
-                                    break  # One finding per pair per file
-                except Exception:
+                    content = safe_read_text(repo_local_path, rel_path, encoding="utf-8", errors="strict", max_bytes=500000)
+                    findings.extend({**item, "file": rel_path, "tool": "memory_leak_checker",
+                                     "severity": "MEDIUM", "category": "performance"}
+                                    for item in js_resource_findings(content))
+                    covered("memory_leak_checker", rel_path, content)
+                except (OSError, ValueError):
                     pass
 
     # 10b. ReDoS: Python reports actual literal re calls rather than
@@ -748,47 +727,18 @@ async def agent_static_analysis(state: PipelineState):
                 )
 
     # 13. Memory Leak Detection — Java (unclosed streams, connections, readers)
-    _JAVA_CLOSEABLE_PATTERN = re.compile(
-        r"new\s+(FileInputStream|FileOutputStream|BufferedReader|BufferedWriter|"
-        r"InputStreamReader|OutputStreamWriter|FileReader|FileWriter|PrintWriter|"
-        r"Scanner|Socket|ServerSocket|Connection|PreparedStatement|ResultSet)\s*\("
-    )
     for root, dirs, files, _ in safe_walk(repo_local_path):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
         for file in files:
             if file.endswith(".java"):
-                file_path = os.path.join(root, file)
+                rel_path = os.path.relpath(os.path.join(root, file), repo_local_path).replace(os.sep, "/")
                 try:
-                    content = safe_read_text(repo_local_path, os.path.relpath(file_path, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='ignore', max_bytes=500000)
-                    rel_path = os.path.relpath(file_path, repo_local_path).replace(
-                        "\\", "/"
-                    )
-                    covered("memory_leak_checker", os.path.relpath(file_path, repo_local_path).replace(os.sep, "/"), content)
-                    has_try_with = "try (" in content or "try(" in content
-                    for match in _JAVA_CLOSEABLE_PATTERN.finditer(content):
-                        match_line = content[: match.start()].count("\n") + 1
-                        all_lines = content.splitlines()
-                        line_content = (
-                            all_lines[match_line - 1]
-                            if match_line <= len(all_lines)
-                            else ""
-                        )
-                        if has_try_with and "try" in line_content:
-                            continue
-                        lines_after = all_lines[match_line : match_line + 50]
-                        if not any("close()" in line for line in lines_after):
-                            resource_type = match.group(1)
-                            findings.append(
-                                {
-                                    "file": rel_path,
-                                    "issue": f"Potential resource leak: '{resource_type}' opened without try-with-resources or explicit close(). This can leak file handles or connections.",
-                                    "tool": "memory_leak_checker",
-                                    "severity": "MEDIUM",
-                                    "line": match_line,
-                                    "category": "performance",
-                                }
-                            )
-                except Exception:
+                    content = safe_read_text(repo_local_path, rel_path, encoding="utf-8", errors="strict", max_bytes=500000)
+                    findings.extend({**item, "file": rel_path, "tool": "memory_leak_checker",
+                                     "severity": "MEDIUM", "category": "performance"}
+                                    for item in java_resource_findings(content))
+                    covered("memory_leak_checker", rel_path, content)
+                except (OSError, ValueError):
                     pass
 
     # 14. Go/Rust/Java N+1 and Performance Detection
@@ -1556,7 +1506,7 @@ async def agent_static_analysis(state: PipelineState):
     deduped_findings = []
     seen = set()
     for f in findings:
-        key = (f["file"], f["line"], f["tool"], f.get("rule") or f.get("issue"))
+        key = (f["file"], f["line"], f["tool"], f.get("rule") or f.get("issue"), f.get("column"))
         if key not in seen:
             seen.add(key)
             deduped_findings.append(f)

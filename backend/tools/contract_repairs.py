@@ -492,3 +492,55 @@ def python_missing_method_call_patch(source, finding):
                         old = ast.get_source_segment(source, expr)
                         return _patch(source, old, old + "()") if old else None
     return None
+
+
+def go_format_integer_patch(source, finding):
+    """Correct a native vet-confirmed direct integer-to-string formatting mismatch."""
+    if finding.get("tool") != "go_vet" or not str(finding.get("file", "")).endswith(".go"):
+        return None
+    diagnostic = re.fullmatch(r"fmt\.Sprintf format %s has arg (\w+) of wrong type (int|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64|uintptr)", finding.get("issue", ""))
+    symbol = finding.get("symbol") or (finding.get("test_evidence") or {}).get("symbol")
+    if not diagnostic or not symbol or not re.fullmatch(r"[A-Za-z_]\w*", symbol):
+        return None
+    arg, kind = diagnostic.groups()
+    if not re.search(r'(?m)^\s*import\s+"fmt"\s*$|^\s*"fmt"\s*$', source):
+        return None
+    # Restrict to the direct one-argument function. More complicated formatting
+    # (dynamic strings, flags, multiple arguments or aliases) needs review.
+    pattern = (r"(?m)^func\s+" + re.escape(symbol) + r"\(\s*" + re.escape(arg) +
+               r"\s+" + kind + r'\s*\)\s*string\s*\{\s*return\s+fmt\.Sprintf\("%s",\s*' +
+               re.escape(arg) + r"\s*\)\s*\}")
+    matches = list(re.finditer(pattern, source))
+    if len(matches) != 1:
+        return None
+    old = matches[0][0]
+    return _patch(source, old, old.replace('"%s"', '"%d"', 1))
+
+
+def java_reader_resource_patch(source, finding):
+    """Wrap a direct reader/return pattern in try-with-resources, not arbitrary I/O."""
+    if (finding.get("tool") != "memory_leak_checker" or finding.get("rule") != "java-resource-BufferedReader"
+            or not str(finding.get("file", "")).endswith(".java")):
+        return None
+    symbol = finding.get("symbol")
+    if not symbol or not re.fullmatch(r"[A-Za-z_]\w*", symbol):
+        return None
+    imports = set(re.findall(r"(?m)^\s*import\s+java\.io\.(\w+)\s*;", source))
+    if not {"BufferedReader", "FileReader", "IOException"} <= imports:
+        return None
+    pattern = (r"(?m)^(?P<indent>[ \t]+)(?:public|private|protected)[ \t]+static[ \t]+String[ \t]+" +
+               re.escape(symbol) + r"\(\s*String\s+(?P<path>" + _IDENT + r")\s*\)\s*throws\s+IOException\s*\{\n"
+               r"(?P<bodyindent>[ \t]+)(?P<declaration>BufferedReader\s+(?P<reader>" + _IDENT +
+               r")\s*=\s*new\s+BufferedReader\(new\s+FileReader\((?P=path)\)\))\s*;\n"
+               r"(?P=bodyindent)return\s+(?P=reader)\.readLine\(\);\n(?P=indent)\}")
+    matches = list(re.finditer(pattern, source))
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    indent = m["bodyindent"]
+    nested = indent + ("\t" if indent.endswith("\t") else " " * max(1, len(indent)-len(m["indent"])))
+    old = m[0]
+    head = old.split("\n", 1)[0]
+    new = (head + "\n" + indent + "try (" + m["declaration"] + ") {\n" +
+           nested + f'return {m["reader"]}.readLine();\n' + indent + "}\n" + m["indent"] + "}")
+    return _patch(source, old, new)
