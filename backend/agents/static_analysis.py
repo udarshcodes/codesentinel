@@ -518,7 +518,7 @@ async def agent_static_analysis(state: PipelineState):
                             findings.append(
                                 {
                                     "file": rel_path,
-                                    "issue": "Potential N+1 query (JS/TS): DB query inside a loop. Consider using Promise.all() or aggregate.",
+                                    "issue": "Potential N+1 query (JS/TS): DB query inside a loop. Use a supported batch or aggregate API; parallel calls do not reduce query count.",
                                     "tool": "js_perf_checker",
                                     "severity": "HIGH",
                                     "line": i + 1,

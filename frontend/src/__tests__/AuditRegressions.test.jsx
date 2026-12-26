@@ -194,11 +194,14 @@ it('distinguishes missing scanner coverage from residual vulnerabilities after p
     security_infrastructure_error:true, security_verified:false, security_retry_count:1,
     security_retry_context:[
       {kind:'scanner_failure',tool:'Cargo clippy',issue:'Clippy is missing'},
-      {tool:'bandit',file:'app.py',line:3,issue:'Unsafe execution'}
+      {tool:'bandit',file:'app.py',line:3,issue:'Unsafe execution'},
+      {kind:'compatibility_fallback',tool:'js_perf_checker',file:'web.js',line:8,issue:'Legacy lookup fallback'}
     ]}} />);
   expect(screen.getByText('Coverage Incomplete', {exact:true})).toBeTruthy();
   expect(screen.getByText('Clippy is missing')).toBeTruthy();
   expect(screen.getByText('Unsafe execution')).toBeTruthy();
+  expect(screen.getByText('Compatibility fallback — review required')).toBeTruthy();
+  expect(screen.getByText('Legacy lookup fallback')).toBeTruthy();
   expect(screen.getByText('Residual finding')).toBeTruthy();
   expect(screen.getByText('Draft Pull Request Created')).toBeTruthy();
 });

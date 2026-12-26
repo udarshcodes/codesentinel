@@ -251,7 +251,7 @@ export default function PRSummary({ state }) {
           <ul className="mt-3 space-y-3">
             {state.security_retry_context.map((item, index) => (
               <li key={index} className="text-sm border-t border-border pt-3 break-words">
-                <p className="font-medium text-status-warning">{item.kind === 'scanner_failure' ? 'Coverage incomplete' : item.kind === 'manual_review' ? 'Manual review required' : 'Residual finding'}</p>
+                <p className="font-medium text-status-warning">{item.kind === 'scanner_failure' ? 'Coverage incomplete' : item.kind === 'manual_review' ? 'Manual review required' : item.kind === 'compatibility_fallback' ? 'Compatibility fallback — review required' : 'Residual finding'}</p>
                 <p className="text-muted-foreground text-xs">{[item.tool, item.file && `${item.file}${item.line ? ':' + item.line : ''}`].filter(Boolean).join(' · ')}</p>
                 <p className="mt-1 whitespace-pre-wrap">{item.issue || 'Verification requires review'}</p>
               </li>
