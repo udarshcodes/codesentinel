@@ -1,0 +1,136 @@
+"""Bounded resource-leak heuristics: match ownership, not file-wide keywords.
+
+These are syntactic checks, not control-flow or alias analysis.
+"""
+import re
+
+_IDENT = r"[A-Za-z_$][\w$]*"
+# Preserve offsets and line numbers while excluding comments and literal text.
+_TOKEN = re.compile(r"""//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""")
+
+
+def _masked(source, strings=True):
+    return _TOKEN.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m[0])
+                      if strings or m[0].startswith(("//", "/*")) else m[0], source)
+
+
+def _end(code, start, opening="{", closing="}"):
+    level = 0
+    for i in range(start, len(code)):
+        if code[i] == opening:
+            level += 1
+        elif code[i] == closing:
+            level -= 1
+            if level == 0:
+                return i
+    return None
+
+
+def _function_scopes(code):
+    # Narrow named function declarations only; never borrow a cleanup from a
+    # different named function. For other syntax report uncertain registrations.
+    pattern = r"(?m)^[ \t]*(?:export[ \t]+)?(?:async[ \t]+)?function[ \t]+" + _IDENT + r"\s*\([^{}]*?\)\s*\{"
+    for m in re.finditer(pattern, code):
+        start = m.end() - 1
+        end = _end(code, start)
+        if end is not None:
+            yield start, end
+
+
+def js_resource_findings(source):
+    code, literals = _masked(source), _masked(source, strings=False)
+    scopes = list(_function_scopes(code))
+    pairs = {"addEventListener": "removeEventListener", "setInterval": "clearInterval",
+             "setTimeout": "clearTimeout", "on": "off"}
+    calls = re.compile(r"(?<![\w$])(?:(?P<receiver>" + _IDENT + r")\s*\.\s*)?"
+                       r"(?P<method>addEventListener|setInterval|setTimeout|on)\s*\(")
+    events = r"""(?P<event>"[A-Za-z0-9_:. -]+"|'[A-Za-z0-9_:. -]+')\s*,\s*(?P<callback>""" + _IDENT + r")(?P<capture>\s*,\s*(?:true|false))?\s*\)"
+    for m in calls.finditer(code):
+        method, receiver = m["method"], m["receiver"]
+        if method == "on" and not receiver:
+            continue
+        # Skip method declarations in object fixtures.
+        end = _end(code, m.end() - 1, "(", ")")
+        if end is None or re.match(r"\s*\{", code[end+1:]):
+            continue
+        scope = next(((a, b) for a, b in reversed(scopes) if a < m.start() < b), None)
+        cleaned = False
+        if scope:
+            a, b = scope
+            prefix = r"(?<![\w$.])" + (re.escape(receiver) + r"\s*\.\s*" if receiver else "")
+            cleanup = pairs[method]
+            if method in {"addEventListener", "on"}:
+                registration = re.match(events, literals[m.end():end+1].lstrip())
+                if registration:
+                    event = registration["event"][1:-1]
+                    callback = registration["callback"]
+                    capture = (registration["capture"] or "").strip()
+                    capture = r"\s*,\s*true" if capture.endswith("true") else r"(?:\s*,\s*false)?"
+                    pattern = (prefix + cleanup + r"\s*\(\s*[\"']" + re.escape(event) + r"[\"']\s*,\s*" +
+                               re.escape(callback) + capture + r"\s*\)")
+                    cleaned = any(code[x.start():x.start()+len(receiver or cleanup)] == (receiver or cleanup)
+                                  for x in re.compile(pattern).finditer(literals, end+1, b))
+            elif method in {"setInterval", "setTimeout"}:
+                declaration = re.search(r"\b(?:const|let|var)\s+(" + _IDENT + r")\s*=\s*$", code[a:m.start()])
+                if declaration:
+                    pattern = prefix + cleanup + r"\s*\(\s*" + re.escape(declaration[1]) + r"\s*\)"
+                    cleaned = bool(re.search(pattern, code[end+1:b]))
+        if not cleaned:
+            yield {"line": source.count("\n", 0, m.start()) + 1,
+                   "column": m.start() - source.rfind("\n", 0, m.start()),
+                   "rule": "js-lifecycle-" + method,
+                   "issue": f"Potential memory leak: '{method}' found without matching '{pairs[method]}'. This can cause memory leaks if listeners/timers are not cleaned up."}
+
+
+_JAVA_TYPES = ("FileInputStream|FileOutputStream|BufferedReader|BufferedWriter|"
+               "InputStreamReader|OutputStreamWriter|FileReader|FileWriter|PrintWriter|"
+               "Scanner|Socket|ServerSocket|Connection|PreparedStatement|ResultSet")
+_JAVA_NEW = re.compile(r"\bnew\s+(" + _JAVA_TYPES + r")\s*\(")
+# These specific standard-library wrappers close the directly owned reader.
+_JAVA_OWNED = {"BufferedReader": {"FileReader", "InputStreamReader"},
+               "BufferedWriter": {"FileWriter", "OutputStreamWriter"}}
+
+
+def java_resource_findings(source):
+    code = _masked(source)
+    constructors = list(_JAVA_NEW.finditer(code))
+    # Only infer wrapper ownership from explicit java.io imports.
+    imported = set(re.findall(r"\bimport\s+java\.io\.(\w+|\*)\s*;", code))
+    owned = set()
+    for outer in constructors:
+        accepted = _JAVA_OWNED.get(outer[1], set())
+        inner = next((m for m in constructors if m.start() >= outer.end() and
+                      not code[outer.end():m.start()].strip()), None)
+        if inner and inner[1] in accepted and {outer[1], inner[1]} <= imported:
+            end = _end(code, inner.end()-1, "(", ")")
+            if end is not None and re.match(r"\s*\)", code[end+1:]):
+                owned.add(inner.start())
+    try_headers = []
+    for m in re.finditer(r"\btry\s*\(", code):
+        end = _end(code, m.end()-1, "(", ")")
+        if end is not None:
+            try_headers.append((m.end(), end))
+    for m in constructors:
+        if m.start() in owned:
+            continue
+        # Only credit a directly declared try resource, not arbitrary
+        # constructors appearing in the initializer of some other resource.
+        declaration = re.search(r"\b(" + _JAVA_TYPES + r")\s+(" + _IDENT + r")\s*=\s*$", code[:m.start()])
+        if declaration and declaration[1] == m[1]:
+            if any(a <= declaration.start() < m.start() < b for a, b in try_headers):
+                continue
+            # Use the innermost lexical block; never match a later sibling
+            # method's close, or a different resource's close.
+            stack = []
+            for brace in re.finditer(r"[{}]", code[:m.start()]):
+                if brace[0] == "{":
+                    stack.append(brace.start())
+                elif stack:
+                    stack.pop()
+            block_end = _end(code, stack[-1]) if stack else None
+            if block_end is not None and re.search(r"(?<![\w$.])" + re.escape(declaration[2]) + r"\s*\.\s*close\s*\(\s*\)", code[m.end():block_end]):
+                continue
+        yield {"line": source.count("\n", 0, m.start()) + 1,
+                   "column": m.start() - source.rfind("\n", 0, m.start()),
+               "rule": "java-resource-" + m[1],
+               "issue": f"Potential resource leak: '{m[1]}' opened without try-with-resources or explicit close(). This can leak file handles or connections."}
