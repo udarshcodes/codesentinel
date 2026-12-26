@@ -494,7 +494,9 @@ async def run_worker():
                 # StateGraph nodes return complete replacement values, not list deltas.
                 state.update(safe_update)
                 capture_usage(state, usage_baseline, cache_baseline)
-                state["last_completed_node"] = node_name
+                # A deferred generation is a checkpoint, not a completed agent.
+                if not (node_name == "code_generator" and safe_update.get("code_generation_deferred")):
+                    state["last_completed_node"] = node_name
                 
                 # Persist state back to SQLite
                 try:
@@ -560,8 +562,11 @@ async def run_worker():
                 if "pipeline_error" in safe_update:
                     event_data["error"] = safe_update["pipeline_error"]
 
-                print(f"Agent {node_name} completed.")
-                await post_event("RUNNING", "agent_complete", event_data)
+                if node_name == "code_generator" and safe_update.get("code_generation_deferred"):
+                    print("Code generation deferred until remaining approvals are resolved.")
+                else:
+                    print(f"Agent {node_name} completed.")
+                    await post_event("RUNNING", "agent_complete", event_data)
 
                 # Check if approval is required and pause execution if so.
                 if node_name in ["repair_planner", "code_generator"]:

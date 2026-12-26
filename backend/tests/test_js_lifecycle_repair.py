@@ -99,6 +99,57 @@ class LifecycleTests(unittest.TestCase):
 
 
 class RetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_approval_defers_same_file_repairs_until_all_approved(self):
+        from agents.code_generator import agent_code_generator
+        from tools.repair_scope import repair_scope_guard
+
+        with tempfile.TemporaryDirectory() as repo:
+            root = Path(repo)
+            source = root / "app.js"
+            source.write_text(SOURCE)
+            (root / "app.test.js").write_text(TEST)
+            (root / "package.json").write_text('{"type":"module"}')
+            findings = enrich_findings(repo, [
+                {"file": "app.js", "line": 2, "tool": "memory_leak_checker"},
+                {"file": "app.js", "line": 6, "tool": "memory_leak_checker"},
+            ], FAILURES, "Node.js (package.json)")
+            state = {
+                "repo_local_path": repo,
+                "repair_plan": [
+                    {"issue_id": 0, "risk_level": "low-risk", "status": "approved"},
+                    {"issue_id": 1, "risk_level": "high-risk", "status": "pending"},
+                ],
+                "investigated_issues": [
+                    {"id": i, "affected_files": ["app.js"], "original_finding": f}
+                    for i, f in enumerate(findings)
+                ],
+                "patches": [],
+            }
+            # Reproduce the original protection: unrelated JS edits are rejected
+            # while a high-risk repair in the same file remains pending.
+            guard = repair_scope_guard(state, "app.js")
+            self.assertIsNotNone(guard(SOURCE, SOURCE + "\n// change"))
+            with patch("agents.code_generator.GROQ_API_KEYS", ["test"]), patch(
+                "agents.code_generator.invoke_llm", AsyncMock()
+            ) as llm:
+                deferred = await agent_code_generator(state)
+                self.assertTrue(deferred["code_generation_deferred"])
+                self.assertEqual(deferred["patches"], [])
+                self.assertEqual(source.read_text(), SOURCE)
+                llm.assert_not_called()
+
+                state["repair_plan"][1]["status"] = "approved"
+                result = await agent_code_generator({**state, **deferred})
+                self.assertFalse(result["code_generation_deferred"])
+                self.assertEqual([p["patch_id"] for p in result["patches"]], [0, 1])
+                self.assertTrue(all(p["applied"] for p in result["patches"]))
+                llm.assert_not_called()
+                self.assertEqual((root / "app.test.js").read_text(), TEST)
+                if shutil.which("node"):
+                    run = subprocess.run(["node", "--test", "app.test.js"], cwd=root,
+                                         capture_output=True, text=True, timeout=20)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     async def test_approval_resume_does_not_repeat_rejected_patch_but_validation_can_retry(self):
         from agents.code_generator import agent_code_generator
         with tempfile.TemporaryDirectory() as repo:
