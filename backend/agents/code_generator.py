@@ -11,7 +11,7 @@ from tools.safe_repo import safe_path_exists
 from tools.safe_path import open_safe
 from tools.remediations import introduces_legacy_ast_api
 from tools.contract_repairs import (native_echo_patch, js_contract_patch, python_arithmetic_patch, python_missing_method_call_patch, introduces_destructive_dom_clear,
-                                    introduces_scanner_suppression, rust_unsigned_mean_patch)
+                                    introduces_scanner_suppression, rust_unsigned_mean_patch, java_string_content_patch)
 from tools.repair_scope import apply_scoped_patch, repair_scope_guard
 
 
@@ -212,6 +212,8 @@ Current file content:
             if not fixed_content and target_file.endswith((".js", ".mjs", ".cjs")):
                 from tools.batch_compatibility import js_batch_loading_patch
                 fixed_content = js_batch_loading_patch(file_content, finding) or js_contract_patch(file_content, finding)
+            if not fixed_content and target_file.endswith(".java"):
+                fixed_content = java_string_content_patch(file_content, finding)
             if not fixed_content and target_file.endswith(".rs"):
                 fixed_content = rust_unsigned_mean_patch(file_content, finding)
             if not fixed_content and finding.get("tool") == "ast_perf_checker":

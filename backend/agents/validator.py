@@ -51,6 +51,8 @@ def classify_test_suite_status(label, result):
     """Prefer runner summary counts to incidental zero-test text."""
     status = result.get("status", "ERROR")
     output = result.get("stdout", "") + "\n" + result.get("stderr", "")
+    if label.startswith("Java (") and result.get("returncode") == 127:
+        return "UNAVAILABLE"
     if label == "Go" and re.search(r"fork/exec .*go-build[^\n]*: permission denied", output):
         return "UNAVAILABLE"
     # Preserve actual execution errors; pytest's exit 5 specifically means no tests.
@@ -467,7 +469,7 @@ async def agent_validator(state: PipelineState):
         # Discover actual project manifests and Python tests independently of
         # the model's single-framework suggestion. Every recognized project
         # gets a full test command; a hint cannot suppress another ecosystem.
-        from tools.test_evidence import has_python_tests, bounded_diagnostics
+        from tools.test_evidence import has_python_tests, bounded_diagnostics, standalone_java_suites
         suites = []
         if any(safe_path_exists(repo_local_path, path) for path in ("pyproject.toml", "setup.py", "requirements.txt")) or has_python_tests(repo_local_path):
             suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no"], repo_local_path))
@@ -491,6 +493,8 @@ async def agent_validator(state: PipelineState):
         if safe_path_exists(repo_local_path, "Cargo.toml"):
             suites.append(("Rust", ["cargo", "test"], repo_local_path))
 
+        suites.extend((label, command, repo_local_path) for label, command in standalone_java_suites(repo_local_path))
+
         test_framework = state.get("knowledge_graph", {}).get("test_framework", "")
         if not suites and test_framework:
             cmd = _validate_and_parse_cmd(test_framework)
@@ -502,7 +506,10 @@ async def agent_validator(state: PipelineState):
                 all_passed = False
 
         for label, cmd, cwd in suites:
-            res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
+            if label.startswith("Java ("):
+                res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60, read_only_repo=True)
+            else:
+                res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
             output = res.get("stdout", "") + "\n" + res.get("stderr", "")
             effective_status = classify_test_suite_status(label, res)
             test_suites.append({"name": label, "status": effective_status,
