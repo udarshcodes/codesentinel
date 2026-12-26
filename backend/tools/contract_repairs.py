@@ -192,6 +192,57 @@ def _js_arithmetic_patch(source, symbol, tests):
     return _patch(source, old, new)
 
 
+def rust_unsigned_mean_patch(source, finding):
+    """Repair a direct u32 slice mean only with explicit empty-input test evidence.
+
+    Widen before summing: a u32 sum can overflow even when the mean fits u32.
+    Preserve integer truncation and the Option return contract on nonempty data.
+    """
+    evidence = finding.get("test_evidence") or {}
+    symbol = evidence.get("symbol")
+    if (finding.get("tool") != "rust_test_baseline" or evidence.get("suite") != "Rust"
+            or not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z_]\w*", symbol)
+            or finding.get("file") != evidence.get("file")
+            or not str(finding.get("file", "")).endswith(".rs")
+            or finding.get("symbol", symbol) != symbol):
+        return None
+    # A direct assertion in a mapped, unchanged inline test establishes None
+    # for empty input. Do not infer a contract from a test name or comment.
+    empty_test = re.compile(
+        r"\s*#\[test\]\s*fn\s+\w+\s*\(\s*\)\s*\{\s*"
+        r"assert_eq!\s*\(\s*" + re.escape(symbol) +
+        r"\s*\(\s*&\s*\[\s*\]\s*\)\s*,\s*None\s*\)\s*;\s*\}"
+    )
+    if not any(isinstance(test.get("source"), str) and test["source"] in source
+               and empty_test.match(test["source"]) for test in evidence.get("tests", [])):
+        return None
+    pattern = re.compile(
+        r"(?m)^(?:pub[ \t]+)?fn[ \t]+" + re.escape(symbol) +
+        r"\s*\(\s*(?P<arg>[A-Za-z_]\w*)\s*:\s*&\s*\[\s*u32\s*\]\s*\)"
+        r"\s*->\s*Option\s*<\s*u32\s*>\s*\{\s*"
+        r"Some\s*\(\s*(?P=arg)\.iter\(\)\.sum::<u32>\(\)\s*/\s*"
+        r"(?P=arg)\.len\(\)\s+as\s+u32\s*\)\s*\}"
+    )
+    production = re.split(r"(?m)^\s*#\[cfg\(test\)\]", source, maxsplit=1)[0]
+    matches = list(pattern.finditer(production))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    if source.count("\n", 0, match.start()) + 1 != evidence.get("line"):
+        return None
+    arg = match["arg"]
+    old = match.group()
+    signature = old.split("{", 1)[0]
+    new = signature + f"""{{
+    if {arg}.is_empty() {{
+        None
+    }} else {{
+        Some(({arg}.iter().map(|&value| value as u128).sum::<u128>() / {arg}.len() as u128) as u32)
+    }}
+}}"""
+    return _patch(source, old, new)
+
+
 def introduces_destructive_dom_clear(path, before, after):
     """Reject new adjacent writes that erase the text just rendered."""
     if not path.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
