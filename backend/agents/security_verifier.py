@@ -129,6 +129,10 @@ async def agent_security_verifier(state: PipelineState):
         if (abs_path in modified_files or str(finding.get("category", "")).lower() == "security"):
             # A skipped or dismissed security finding in an unchanged file is
             # still residual evidence. Do not allow an unrelated fix to hide it.
+            from tools.batch_compatibility import compatibility_residual
+            if compatibility_residual(state, finding):
+                finding = {**finding, "kind": "compatibility_fallback",
+                           "issue": finding["issue"] + " Verified batch fast path retains the original adapter or missing-record fallback; residual query cost requires review."}
             still_vulnerable.append(finding)
 
     still_vulnerable.extend(_manual_security_diagnostics(state, still_vulnerable))
@@ -149,8 +153,8 @@ async def agent_security_verifier(state: PipelineState):
                     or issue.get("id") in state.get("unresolvable_fixes", [])):
                 continue
             for residual in still_vulnerable:
-                if residual.get("kind") == "manual_review":
-                    continue  # No automatic retry can grant human approval.
+                if residual.get("kind") in {"manual_review", "compatibility_fallback"}:
+                    continue  # No retry may remove required compatibility or human review.
                 same_path = original.get("file") == residual.get("file") and bool(original.get("file"))
                 original_symbol = (original.get("test_evidence") or {}).get("symbol") or original.get("symbol")
                 residual_symbol = residual.get("symbol")

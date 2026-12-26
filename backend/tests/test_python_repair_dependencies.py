@@ -77,16 +77,33 @@ class PythonRepairDependencyTests(unittest.TestCase):
         self.assertIsNotNone(repair)
         self.assertTrue(apply_patch(repair, self.repo, "app.py")["success"])
         repaired = self.source_path.read_text()
-        self.assertIn("query_accounts(include_children=True)", repaired)
+        self.assertIn(".bind(include_children=True)", repaired)
+        self.assertIn("_cs_query(**_cs_options)", repaired)
         self.assertNotIn("sqlalchemy", repaired)
         tree = ast.parse(repaired)
         loop = next(n for n in ast.walk(tree) if isinstance(n, ast.For))
-        self.assertEqual(supported_batch_loop(tree, loop, "children", self.finding["test_evidence"]), "include_children")
+        self.assertIsNone(supported_batch_loop(tree, loop, "children", self.finding["test_evidence"]))
+        # The compatibility path is not proof that every adapter batches.
         # Execute only the synthetic regression fixture under our control.
         scope = {}
         exec(compile(repaired, "app.py", "exec"), scope)
         exec(compile(TEST.replace("from app import report\n", ""), "test_app.py", "exec"), scope)
         scope["test_batch"]()
+        class LegacySession:
+            def query_accounts(self):
+                from types import SimpleNamespace
+                return [SimpleNamespace(name="A", children=["child"])]
+        self.assertEqual(scope["report"](LegacySession()), [("A", ["child"])])
+        class BrokenSession:
+            def __init__(self):
+                self.calls = 0
+            def query_accounts(self, include_children=False):
+                self.calls += 1
+                raise TypeError("backend failure")
+        broken = BrokenSession()
+        with self.assertRaisesRegex(TypeError, "backend failure"):
+            scope["report"](broken)
+        self.assertEqual(broken.calls, 1)
 
     def test_no_batch_guess_without_query_count_contract(self):
         evidence = self.finding["test_evidence"]
@@ -142,7 +159,7 @@ class PipelineDependencyTests(unittest.IsolatedAsyncioTestCase):
                 result = await agent_code_generator(state)
             llm.assert_not_awaited()
             self.assertTrue(result["patches"][0]["applied"])
-            self.assertIn("include_children=True", app.read_text())
+            self.assertIn(".bind(include_children=True)", app.read_text())
             self.assertTrue(result["security_verification_pending"])
             self.assertEqual(result["security_retry_context"], [])
 

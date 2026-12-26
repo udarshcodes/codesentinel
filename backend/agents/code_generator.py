@@ -210,7 +210,8 @@ Current file content:
                     continue
                 fixed_content = role_patch or native_echo_patch(file_content, finding) or python_arithmetic_patch(file_content, finding) or python_missing_method_call_patch(file_content, finding)
             if not fixed_content and target_file.endswith((".js", ".mjs", ".cjs")):
-                fixed_content = js_contract_patch(file_content, finding)
+                from tools.batch_compatibility import js_batch_loading_patch
+                fixed_content = js_batch_loading_patch(file_content, finding) or js_contract_patch(file_content, finding)
             if not fixed_content and finding.get("tool") == "ast_perf_checker":
                 from tools.python_batch_evidence import batch_loading_patch
                 fixed_content = batch_loading_patch(file_content, finding)
@@ -257,7 +258,7 @@ Current file content:
 
                 from tools.patch_applier import apply_patch
 
-                patch_result = apply_scoped_patch(apply_patch, state, fixed_content, repo_local_path, target_file, issue_id)
+                patch_result = apply_scoped_patch(apply_patch, {**state, "patches": list(patches) + new_patches}, fixed_content, repo_local_path, target_file, issue_id)
 
                 if patch_result["success"]:
                     print(

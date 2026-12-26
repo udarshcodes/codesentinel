@@ -90,6 +90,13 @@ def apply_scoped_patch(apply_patch, state, patch_text, repo, path, issue_id=None
         def combined(before, after):
             return (protected(before, after) if protected else None) or role_guard(before, after)
         guard = combined
+    from tools.batch_compatibility import batch_compatibility_guard
+    batch_guard = batch_compatibility_guard(state, path, issue_id)
+    if batch_guard is not None:
+        previous_guard = guard
+        def combined_batch(before, after):
+            return (previous_guard(before, after) if previous_guard else None) or batch_guard(before, after)
+        guard = combined_batch
     if guard is None:
         return apply_patch(patch_text, repo, path)
     return apply_patch(patch_text, repo, path, change_guard=guard)

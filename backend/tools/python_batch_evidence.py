@@ -75,7 +75,7 @@ def supported_batch_loop(tree, loop, attribute, evidence):
 
 
 def batch_loading_patch(source, finding):
-    """Use a test-proven keyword; never assume an ORM or add an import."""
+    """Use a test-proven keyword only when the adapter accepts it; retain legacy calls."""
     if finding.get("tool") != "ast_perf_checker":
         return None
     evidence = finding.get("test_evidence") or {}
@@ -91,10 +91,49 @@ def batch_loading_patch(source, finding):
         if not isinstance(loop, ast.For) or not isinstance(loop.iter, ast.Call) or loop.iter.keywords:
             continue
         keyword = supported_batch_loop(tree, loop, attribute, evidence)
-        if keyword:
-            old = ast.get_source_segment(source, loop.iter)
-            if old and old.endswith("()") and source.count(old) == 1:
-                candidates.append((old, old[:-1] + keyword + "=True)"))
+        if not keyword:
+            continue
+        functions = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef) and loop in fn.body
+                     and not fn.decorator_list and fn.name == evidence.get("symbol")]
+        if len(functions) != 1:
+            continue
+        fn = functions[0]
+        reserved = {"_cs_inspect", "_cs_query", "_cs_options"}
+        if any(isinstance(n, ast.Name) and n.id in reserved or isinstance(n, ast.arg) and n.arg in reserved
+               or isinstance(n, ast.alias) and (n.asname or n.name) in reserved for n in ast.walk(fn)):
+            continue
+        old = ast.get_source_segment(source, fn)
+        call = ast.get_source_segment(source, loop.iter.func)
+        if not old or not call or source.count(old) != 1 or loop.lineno == fn.lineno:
+            continue
+        lines = old.splitlines(keepends=True)
+        offset = loop.lineno - fn.lineno
+        header = lines[offset]
+        import re
+        found = re.fullmatch(r"( +)for ([A-Za-z_][A-Za-z0-9_]*) in " + re.escape(call) + r"\(\):\n", header)
+        if not found:
+            continue
+        indent, target = found.groups()
+        if not keyword.isidentifier():
+            continue
+        replacement = [
+            "import inspect as _cs_inspect",
+            "_cs_query = " + call,
+            "try:",
+            "    _cs_inspect.signature(_cs_query).bind(" + keyword + "=True)",
+            "except (TypeError, ValueError):",
+            "    _cs_options = {}",
+            "else:",
+            "    _cs_options = {" + repr(keyword) + ": True}",
+            "for " + target + " in _cs_query(**_cs_options):",
+        ]
+        lines[offset] = "".join(indent + line + "\n" for line in replacement)
+        new = "".join(lines)
+        try:
+            ast.parse(new)
+        except SyntaxError:
+            continue
+        candidates.append((old, new))
     if len(candidates) != 1:
         return None
     old, new = candidates[0]
