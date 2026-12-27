@@ -517,6 +517,60 @@ def go_format_integer_patch(source, finding):
     return _patch(source, old, old.replace('"%s"', '"%d"', 1))
 
 
+def go_reader_resource_patch(source, finding):
+    """Add cleanup to an unambiguous os.Open/io.ReadAll ownership pattern.
+
+    Preserve the original read result, including partial bytes returned with an
+    error. Only match straight-line functions with a checked open and no
+    ownership transfer; other forms remain outside this deterministic repair.
+    """
+    if finding.get("tool") != "go_leak_detector" or not str(finding.get("file", "")).endswith(".go"):
+        return None
+    symbol = finding.get("symbol")
+    if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z_]\w*", symbol):
+        return None
+    # Match real source, not a function declaration embedded in a comment or
+    # raw string. The narrow repair does not support aliases or dot imports.
+    from tools.resource_evidence import _masked
+    code = _masked(source)
+    literals = _masked(source, strings=False)
+    imports = set()
+    for m in re.finditer(r'(?m)^import[ \t]+(?:"([^"\n]+)"[ \t]*$|\(([^)]*)\))', literals):
+        if code[m.start():m.start()+6] != "import":
+            continue
+        if m[1]:
+            imports.add(m[1])
+        else:
+            imports.update(re.findall(r'(?m)^[ \t]*"([^"\n]+)"[ \t]*$', m[2]))
+    if not {"os", "io"} <= imports:
+        return None
+    ident = r"[A-Za-z_]\w*"
+    pattern = (
+        r"(?m)^func[ \t]+" + re.escape(symbol) +
+        r"\([ \t]*(?P<path>" + ident + r")[ \t]+string[ \t]*\)[ \t]*"
+        r"\([ \t]*string[ \t]*,[ \t]*error[ \t]*\)[ \t]*\{\n"
+        r"(?P<indent>[ \t]+)(?P<handle>" + ident + r"),[ \t]*(?P<err>" + ident +
+        r")[ \t]*:=[ \t]*os\.Open\((?P=path)\)[ \t]*\n"
+        r"(?P=indent)if[ \t]+(?P=err)[ \t]*!=[ \t]*nil[ \t]*\{\n"
+        r'[ \t]+return[ \t]+"",[ \t]*(?P=err)[ \t]*\n'
+        r"(?P=indent)\}[ \t]*\n"
+        r"(?P<read>(?P=indent)(?P<data>" + ident + r"),[ \t]*(?P=err)"
+        r"[ \t]*:=[ \t]*io\.ReadAll\((?P=handle)\)[ \t]*\n)"
+        r"(?P=indent)return[ \t]+string\((?P=data)\),[ \t]*(?P=err)[ \t]*\n\}"
+    )
+    matches = [m for m in re.finditer(pattern, source) if code[m.start():m.start()+4] == "func"]
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    names = [m["path"], m["handle"], m["err"], m["data"]]
+    if len(set(names)) != len(names) or set(names) & {"_", "os", "io", "string", "error", "nil"}:
+        return None
+    insertion = m.start("read") - m.start()
+    old = m[0]
+    new = old[:insertion] + f'{m["indent"]}defer {m["handle"]}.Close()\n' + old[insertion:]
+    return _patch(source, old, new)
+
+
 def java_reader_resource_patch(source, finding):
     """Wrap a direct reader/return pattern in try-with-resources, not arbitrary I/O."""
     if (finding.get("tool") != "memory_leak_checker" or finding.get("rule") != "java-resource-BufferedReader"

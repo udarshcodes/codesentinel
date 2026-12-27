@@ -11,7 +11,7 @@ from tools.safe_repo import safe_path_exists
 from tools.safe_path import open_safe
 from tools.remediations import introduces_legacy_ast_api
 from tools.contract_repairs import (native_echo_patch, js_contract_patch, python_arithmetic_patch, python_missing_method_call_patch, introduces_destructive_dom_clear,
-                                    introduces_scanner_suppression, rust_unsigned_mean_patch, java_string_content_patch, go_format_integer_patch, java_reader_resource_patch)
+                                    introduces_scanner_suppression, rust_unsigned_mean_patch, java_string_content_patch, go_format_integer_patch, go_reader_resource_patch, java_reader_resource_patch)
 from tools.repair_scope import apply_scoped_patch, repair_scope_guard
 
 
@@ -220,7 +220,7 @@ Current file content:
                 from tools.batch_compatibility import js_batch_loading_patch
                 fixed_content = js_batch_loading_patch(file_content, finding) or js_contract_patch(file_content, finding)
             if not fixed_content and target_file.endswith(".go"):
-                fixed_content = go_format_integer_patch(file_content, finding)
+                fixed_content = go_reader_resource_patch(file_content, finding) or go_format_integer_patch(file_content, finding)
             if not fixed_content and target_file.endswith(".java"):
                 fixed_content = java_reader_resource_patch(file_content, finding) or java_string_content_patch(file_content, finding)
             if not fixed_content and target_file.endswith(".rs"):
