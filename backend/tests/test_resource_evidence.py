@@ -1,9 +1,10 @@
 import unittest
 import tempfile
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 
 from tools.resource_evidence import java_resource_findings, js_resource_findings
-from tools.contract_repairs import go_format_integer_patch, java_reader_resource_patch
+from tools.contract_repairs import go_format_integer_patch, go_reader_resource_patch, java_reader_resource_patch
 from tools.patch_applier import apply_patch
 
 
@@ -117,6 +118,81 @@ class GoFormatTests(unittest.TestCase):
         self.assertIsNone(go_format_integer_patch(source, {**finding, "symbol": "other"}))
         self.assertIsNone(go_format_integer_patch(source.replace('n int', 'n string'), finding))
         self.assertIsNone(go_format_integer_patch(source + source, finding))
+
+
+class GoReaderRepairTests(unittest.TestCase):
+    SOURCE = """package sample
+
+import (
+    "io"
+    "os"
+)
+
+func loadText(filename string) (string, error) {
+    handle, failure := os.Open(filename)
+    if failure != nil {
+        return "", failure
+    }
+    payload, failure := io.ReadAll(handle)
+    return string(payload), failure
+}
+"""
+    FINDING = {"file": "source.go", "tool": "go_leak_detector",
+               "symbol": "loadText", "line": 9}
+
+    def test_cleanup_is_the_only_change_and_preserves_partial_read_result(self):
+        candidate = go_reader_resource_patch(self.SOURCE, self.FINDING)
+        expected = self.SOURCE.replace("    payload, failure :=", "    defer handle.Close()\n    payload, failure :=")
+        with tempfile.TemporaryDirectory() as repo:
+            path = Path(repo, "source.go")
+            path.write_text(self.SOURCE)
+            self.assertIsNotNone(candidate)
+            self.assertTrue(apply_patch(candidate, repo, path.name)["success"])
+            self.assertEqual(path.read_text(), expected)
+            # No rewrite to return "", failure when ReadAll returns partial bytes.
+            self.assertEqual(path.read_text().replace("    defer handle.Close()\n", ""), self.SOURCE)
+        self.assertIsNone(go_reader_resource_patch(expected, self.FINDING))
+        self.assertIsNotNone(go_reader_resource_patch(self.SOURCE.replace("    ", "\t"), self.FINDING))
+        self.assertIsNotNone(go_reader_resource_patch(self.SOURCE.replace("func loadText", "// shifted\nfunc loadText"), self.FINDING))
+
+    def test_abstains_for_unproved_ownership_or_imports(self):
+        for source in (
+            self.SOURCE.replace('    "os"', '    custom "os"'),
+            self.SOURCE.replace('    "io"', '    . "io"'),
+            self.SOURCE.replace("if failure != nil", "if failure == nil"),
+            self.SOURCE.replace("return string(payload), failure", "return useHandle(handle), failure"),
+            self.SOURCE.replace("    payload, failure :=", "    defer handle.Close()\n    payload, failure :="),
+            self.SOURCE.replace("func loadText", "/*\nfunc loadText") + "*/",
+            self.SOURCE.replace("func loadText", "var snippet = `\nfunc loadText") + "`",
+            self.SOURCE + self.SOURCE[self.SOURCE.index("func loadText"):],
+        ):
+            with self.subTest(source=source):
+                self.assertIsNone(go_reader_resource_patch(source, self.FINDING))
+        self.assertIsNone(go_reader_resource_patch(self.SOURCE, {**self.FINDING, "tool": "llm"}))
+        self.assertIsNone(go_reader_resource_patch(self.SOURCE, {**self.FINDING, "symbol": "unknown"}))
+
+
+class GoReaderGeneratorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generation_preserves_return_contract_without_llm(self):
+        from agents.code_generator import agent_code_generator
+        source = GoReaderRepairTests.SOURCE
+        finding = GoReaderRepairTests.FINDING
+        with tempfile.TemporaryDirectory() as repo:
+            target = Path(repo, finding["file"])
+            target.write_text(source)
+            state = {
+                "repo_local_path": repo,
+                "repair_plan": [{"issue_id": 1, "status": "approved", "risk_level": "low-risk"}],
+                "investigated_issues": [{"id": 1, "affected_files": [target.name], "original_finding": finding}],
+            }
+            with patch("agents.code_generator.GROQ_API_KEYS", ["test"]), patch(
+                "agents.code_generator.invoke_llm", AsyncMock()
+            ) as llm:
+                result = await agent_code_generator(state)
+            llm.assert_not_called()
+            self.assertEqual(len(result["patches"]), 1)
+            self.assertTrue(result["patches"][0]["applied"])
+            self.assertEqual(target.read_text().replace("    defer handle.Close()\n", ""), source)
 
 
 class JavaReaderRepairTests(unittest.TestCase):
