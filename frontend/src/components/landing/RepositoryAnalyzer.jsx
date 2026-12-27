@@ -36,6 +36,7 @@ export default function RepositoryAnalyzer({ repoUrlInput, setRepoUrlInput, star
           </button>
 
         </form>
+        <a href="/?sample=1" className="mt-5 text-sm font-semibold text-[#C4B5FD] hover:text-white underline underline-offset-4">Try a sample repo</a>
         {errorMsg && <p id="repo-error" role="alert" className="mt-4 text-red-400 text-sm">{errorMsg}</p>}
         <p id="repo-help" className="mt-4 text-[#A1A1AA] text-xs font-mono">Accepts public GitHub repository URLs and organization wildcards.</p>
       </div>

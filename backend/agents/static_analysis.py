@@ -49,6 +49,25 @@ async def agent_static_analysis(state: PipelineState):
     if not has_python:
         scanner_notes.append("Python scanners were not run: no Python source files were found.")
 
+    scanners_failed = _run_external_scanners(repo_local_path, has_python, findings, covered, record_failure, scanner_notes, collect_coverage, coverage, scanners_failed)
+    scanners_failed = _scan_python_js_and_cycles(repo_local_path, state, findings, covered, record_failure, collect_coverage, scanners_failed)
+    _scan_duplicates_polyglot_and_html(repo_local_path, findings, covered)
+    _scan_dead_code_and_css(repo_local_path, findings, scanner_notes)
+    _scan_go_resources_complexity_secrets_symlinks(repo_local_path, findings, covered)
+
+    # Deduplicate findings by file and line
+    deduped_findings = []
+    seen = set()
+    for f in findings:
+        key = (f["file"], f["line"], f["tool"], f.get("rule") or f.get("issue"), f.get("column"))
+        if key not in seen:
+            seen.add(key)
+            deduped_findings.append(f)
+
+    return {"static_findings": deduped_findings, "scanners_failed": scanners_failed, "scanner_notes": scanner_notes, "scanner_failures": scanner_failures, "scan_file_coverage": {tool: sorted(paths) for tool, paths in coverage.items()}}
+
+
+def _run_external_scanners(repo_local_path, has_python, findings, covered, record_failure, scanner_notes, collect_coverage, coverage, scanners_failed):
     # 1. Semgrep
     try:
         result = run_sandboxed_subprocess(
@@ -386,7 +405,10 @@ async def agent_static_analysis(state: PipelineState):
             scanners_failed = True
             print(f"Cargo clippy skipped or failed in {cdir}: {e}")
             record_failure('Cargo clippy', str(e))
+    return scanners_failed
 
+
+def _scan_python_js_and_cycles(repo_local_path, state, findings, covered, record_failure, collect_coverage, scanners_failed):
     # 7. Performance AST Checker (SQLAlchemy / ORM N+1)
 
     # ORM-related attribute patterns that suggest lazy-loaded relationships
@@ -572,7 +594,7 @@ async def agent_static_analysis(state: PipelineState):
 
     # 10. Memory Leak Detection — JS/TS (addEventListener without removeEventListener,
     #     setInterval without clearInterval)
-    from tools.resource_evidence import js_resource_findings, java_resource_findings
+    from tools.resource_evidence import js_resource_findings
     for root, dirs, files, _ in safe_walk(repo_local_path):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
         for file in files:
@@ -643,7 +665,11 @@ async def agent_static_analysis(state: PipelineState):
         scanners_failed = True
         print(f"[StaticAnalysis] Circular dependency check failed: {e}")
         record_failure('[StaticAnalysis] Circular dependency', str(e))
+    return scanners_failed
 
+
+def _scan_duplicates_polyglot_and_html(repo_local_path, findings, covered):
+    from tools.resource_evidence import java_resource_findings
     # 12. Duplicate Code Detection (function body hashing)
     import hashlib
 
@@ -900,6 +926,8 @@ async def agent_static_analysis(state: PipelineState):
                 except Exception:
                     pass
 
+
+def _scan_dead_code_and_css(repo_local_path, findings, scanner_notes):
     # ── 16. Dead Code Detection (unused functions / classes / files) ──────
     all_repo_sources: dict[str, str] = {}
     css_source_paths = []
@@ -1208,6 +1236,8 @@ async def agent_static_analysis(state: PipelineState):
                     }
                 )
 
+
+def _scan_go_resources_complexity_secrets_symlinks(repo_local_path, findings, covered):
     # ── 16b. Go Resource Leak Detection ───────────────────────────────────
     from tools.resource_evidence import go_resource_findings
     for root_dir, dirs, fnames, _ in safe_walk(repo_local_path):
@@ -1459,17 +1489,6 @@ async def agent_static_analysis(state: PipelineState):
                     "remediation_mode": "manual_review",
                 }
             )
-
-    # Deduplicate findings by file and line
-    deduped_findings = []
-    seen = set()
-    for f in findings:
-        key = (f["file"], f["line"], f["tool"], f.get("rule") or f.get("issue"), f.get("column"))
-        if key not in seen:
-            seen.add(key)
-            deduped_findings.append(f)
-
-    return {"static_findings": deduped_findings, "scanners_failed": scanners_failed, "scanner_notes": scanner_notes, "scanner_failures": scanner_failures, "scan_file_coverage": {tool: sorted(paths) for tool, paths in coverage.items()}}
 
 
 def _is_inside_with(tree, target_lineno: int) -> bool:

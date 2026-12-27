@@ -16,6 +16,39 @@ async def agent_dependency_analyzer(state: PipelineState):
     if not repo_local_path:
         return {"dependency_findings": findings, "osv_failed": False}
 
+    dependencies = _collect_dependencies(repo_local_path)
+    outdated_results = await _scan_outdated_dependencies(dependencies, findings)
+    osv_failed, cves_map = await _scan_osv_dependencies(dependencies, outdated_results, findings)
+
+    graph = state.get("dependency_graph", {})
+    cycles = graph.get("eager_cycles", graph.get("cycles", state.get(
+        "knowledge_graph", {}
+    ).get("dependency_graph_summary", {}).get("cycles", [])))
+    for cycle in cycles:
+        cycle_str = " -> ".join(cycle)
+        findings.append(
+            {
+                "file": cycle[0] if cycle else "Architecture",
+                "issue": f"Circular import detected: {cycle_str}",
+                "cve": "N/A",
+                "package": "Internal Architecture",
+                "severity": "MEDIUM",
+            }
+        )
+
+    if osv_failed:
+        raise RuntimeError("OSV vulnerability scanning failed or was unavailable (Failing closed).")
+
+    result = {"dependency_findings": findings, "osv_failed": osv_failed}
+    if state.get("_collect_scan_coverage") is True:
+        result["clean_dependency_pins"] = [
+            (dep.get("file"), dep["ecosystem"], dep["name"], dep["version"])
+            for dep in dependencies if dependency_key(dep) in cves_map and not cves_map[dependency_key(dep)]
+        ]
+    return result
+
+
+def _collect_dependencies(repo_local_path):
     dependencies = []
 
     req_paths = []
@@ -283,7 +316,10 @@ async def agent_dependency_analyzer(state: PipelineState):
                         )
                 except Exception as e:
                     print(f"Warning: Silent exception caught: {e}")
+    return dependencies
 
+
+async def _scan_outdated_dependencies(dependencies, findings):
     def is_outdated(current: str, latest: str) -> bool:
         if current == latest or current in ("latest", "unknown", "*", ""):
             return False
@@ -381,7 +417,10 @@ async def agent_dependency_analyzer(state: PipelineState):
                     "severity": "LOW",
                 }
             )
+    return outdated_results
 
+
+async def _scan_osv_dependencies(dependencies, outdated_results, findings):
     # Hit OSV API using batch query
     from tools.osv_client import batch_query_osv, fetch_vuln_details
 
@@ -492,33 +531,7 @@ async def agent_dependency_analyzer(state: PipelineState):
                    {"remediation_mode": "manual_review"}),
             }
         )
-
-    graph = state.get("dependency_graph", {})
-    cycles = graph.get("eager_cycles", graph.get("cycles", state.get(
-        "knowledge_graph", {}
-    ).get("dependency_graph_summary", {}).get("cycles", [])))
-    for cycle in cycles:
-        cycle_str = " -> ".join(cycle)
-        findings.append(
-            {
-                "file": cycle[0] if cycle else "Architecture",
-                "issue": f"Circular import detected: {cycle_str}",
-                "cve": "N/A",
-                "package": "Internal Architecture",
-                "severity": "MEDIUM",
-            }
-        )
-
-    if osv_failed:
-        raise RuntimeError("OSV vulnerability scanning failed or was unavailable (Failing closed).")
-
-    result = {"dependency_findings": findings, "osv_failed": osv_failed}
-    if state.get("_collect_scan_coverage") is True:
-        result["clean_dependency_pins"] = [
-            (dep.get("file"), dep["ecosystem"], dep["name"], dep["version"])
-            for dep in dependencies if dependency_key(dep) in cves_map and not cves_map[dependency_key(dep)]
-        ]
-    return result
+    return osv_failed, cves_map
 
 
 def resolved_npm_version(name, declared, manifest, lock, section):

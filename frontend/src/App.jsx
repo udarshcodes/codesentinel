@@ -6,6 +6,7 @@ import PipelineDashboard from './components/dashboard/PipelineDashboard'
 import ThemeToggle from './components/dashboard/ThemeToggle'
 import LandingPage from './components/landing/LandingPage'
 import AdminDashboard from './pages/admin/AdminDashboard'
+import SampleRun from './pages/SampleRun'
 import { ArrowLeft } from 'lucide-react'
 
 function App() {
@@ -42,6 +43,8 @@ function App() {
     if (redirectAdmin) return <a href={adminDestination}>Open admin dashboard</a>
     return <AdminDashboard />
   }
+
+  if (new URLSearchParams(window.location.search).get('sample') === '1') return <SampleRun />
 
   const startAnalysis = async (e) => {
     if (e) e.preventDefault()
