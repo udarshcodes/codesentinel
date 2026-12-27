@@ -1209,22 +1209,7 @@ async def agent_static_analysis(state: PipelineState):
                 )
 
     # ── 16b. Go Resource Leak Detection ───────────────────────────────────
-    _GO_OPEN_PATTERNS = [
-        (
-            re.compile(
-                r"(\w+)\s*(?:,\s*\w+)?\s*(?::=|=)\s*os\.(?:Open|Create|OpenFile)\s*\("
-            ),
-            "os.Open/Create",
-        ),
-        (
-            re.compile(r"(\w+)\s*(?:,\s*\w+)?\s*(?::=|=)\s*net\.(?:Dial|Listen)\s*\("),
-            "net.Dial/Listen",
-        ),
-        (
-            re.compile(r"(\w+)\s*(?:,\s*\w+)?\s*(?::=|=)\s*http\.(?:Get|Post|Do)\s*\("),
-            "http.Get/Post",
-        ),
-    ]
+    from tools.resource_evidence import go_resource_findings
     for root_dir, dirs, fnames, _ in safe_walk(repo_local_path):
         dirs[:] = [
             d for d in dirs if d not in (".git", "node_modules", "vendor", "target")
@@ -1233,43 +1218,16 @@ async def agent_static_analysis(state: PipelineState):
             if not fname.endswith(".go"):
                 continue
             fpath = os.path.join(root_dir, fname)
-            rel_path = os.path.relpath(fpath, repo_local_path).replace("\\", "/")
+            rel_path = os.path.relpath(fpath, repo_local_path).replace(os.sep, "/")
             try:
-                content = safe_read_text(repo_local_path, os.path.relpath(fpath, repo_local_path).replace('\\', '/'), encoding='utf-8', errors='strict', max_bytes=500000)
-                lines = content.splitlines()
-                for i, line in enumerate(lines):
-                    for pattern, desc in _GO_OPEN_PATTERNS:
-                        m = pattern.search(line)
-                        if m:
-                            var_name = m.group(1)
-                            # Check if a defer <var>.Close() exists in the next 5 lines
-                            # Match actual defer statements, not mentions in comments.
-                            lookahead = []
-                            for following in lines[i + 1 : i + 6]:
-                                if re.match(r"^\s*func\b", following):
-                                    break
-                                lookahead.append(following)
-                            close = re.compile(r"^\s*defer\s+" + re.escape(var_name) +
-                                               (r"\.Body\.Close\(\)" if desc == "http.Get/Post" else r"\.Close\(\)") +
-                                               r"\s*;?\s*(?://.*)?$")
-                            if (
-                                not any(close.match(line) for line in lookahead)
-                            ):
-                                findings.append(
-                                    {
-                                        "file": rel_path,
-                                        "issue": f"Potential resource leak (Go): {desc} result '{var_name}' opened without a subsequent 'defer {var_name}.Close()'.",
-                                        "tool": "go_leak_detector",
-                                        "severity": "MEDIUM",
-                                        "line": i + 1,
-                                        "category": "performance",
-                                    }
-                                )
-                            break
-                # Do not credit partial or invalid UTF-8 reads.
+                content = safe_read_text(repo_local_path, rel_path, encoding="utf-8", errors="strict", max_bytes=500000)
+                findings.extend({**item, "file": rel_path, "tool": "go_leak_detector",
+                                 "severity": "MEDIUM", "category": "performance"}
+                                for item in go_resource_findings(content))
+                # Keep conservative coverage for lexical forms outside the original scan contract.
                 if "/*" not in content and "`" not in content:
                     covered("go_leak_detector", rel_path, content)
-            except Exception:
+            except (OSError, ValueError):
                 pass
 
     # ── 17. Long Methods Detection ────────────────────────────────────────

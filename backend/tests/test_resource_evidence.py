@@ -3,7 +3,7 @@ import tempfile
 from unittest.mock import AsyncMock, patch
 from pathlib import Path
 
-from tools.resource_evidence import java_resource_findings, js_resource_findings
+from tools.resource_evidence import go_resource_findings, java_resource_findings, js_resource_findings
 from tools.contract_repairs import go_format_integer_patch, go_reader_resource_patch, java_reader_resource_patch
 from tools.patch_applier import apply_patch
 
@@ -96,6 +96,53 @@ class Example {
             self.assertEqual(len(list(java_resource_findings(source.replace("CLEANUP", cleanup)))), 1)
         for cleanup in ('reader.close();', 'try { use(reader); } finally { reader.close(); }'):
             self.assertEqual(list(java_resource_findings(source.replace("CLEANUP", cleanup))), [])
+
+    def test_go_defer_requires_success_path_and_matching_handle(self):
+        source = """func read(path string) error {
+    file, err := os.Open(path)
+    if err != nil {
+        return err
+    }
+    CLEANUP
+    return nil
+}"""
+        for cleanup in (
+            "if flag {\n        defer file.Close()\n    }",
+            "return nil\n    defer file.Close()",
+            "defer other.Close()",
+            "/*\n    defer file.Close()\n    */",
+            "func() {\n        defer file.Close()\n    }",
+            "if flag { return nil }\n    defer file.Close()",
+            "label: defer file.Close()",
+            "}\nfunc another() {\n    defer file.Close()",
+        ):
+            with self.subTest(cleanup=cleanup):
+                self.assertEqual(len(list(go_resource_findings(source.replace("CLEANUP", cleanup)))), 1)
+        self.assertEqual(list(go_resource_findings(source.replace("CLEANUP", "defer file.Close()"))), [])
+        delayed = source.replace("CLEANUP", "defer file.Close()").replace("if err != nil {", "if err != nil {\n\n\n")
+        self.assertEqual(list(go_resource_findings(delayed)), [])
+        self.assertEqual(list(go_resource_findings(delayed.replace("\n", "\r\n"))), [])
+
+    def test_go_multiline_calls_and_http_response_cleanup(self):
+        source = """func fetch(url string) error {
+    response, err := http.Get(
+        url,
+    )
+    if err != nil { return err }
+    defer response.Body.Close()
+    return nil
+}"""
+        self.assertEqual(list(go_resource_findings(source)), [])
+        findings = list(go_resource_findings(source.replace("response.Body.Close()", "response.Close()")))
+        self.assertEqual(len(findings), 1)
+        self.assertIn("response.Body.Close()", findings[0]["issue"])
+        self.assertEqual(findings[0]["line"], 2)
+
+    def test_go_comments_and_raw_literals_are_not_resource_evidence(self):
+        source = '/* file, err := os.Open(path) */\nvar example = `file, err := os.Open(path)`'
+        self.assertEqual(list(go_resource_findings(source)), [])
+        source = 'func read() {\n file, err := os.Open(path)\n text := `\n defer file.Close()\n `\n}'
+        self.assertEqual(len(list(go_resource_findings(source))), 1)
 
     def test_comment_and_string_are_not_resource_allocations(self):
         self.assertEqual(list(js_resource_findings('// setInterval(cb, 1)\nlet s = "setTimeout(cb, 1)";')), [])
