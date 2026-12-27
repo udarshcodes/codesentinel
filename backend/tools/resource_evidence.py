@@ -164,3 +164,49 @@ def java_resource_findings(source):
                    "column": m.start() - source.rfind("\n", 0, m.start()),
                "rule": "java-resource-" + m[1],
                "issue": f"Potential resource leak: '{m[1]}' opened without try-with-resources or explicit close(). This can leak file handles or connections."}
+
+
+# Go raw strings do not support escape sequences. Mask them separately from
+# Java/JS template literals, while retaining offsets and newlines.
+_GO_TOKEN = re.compile(r"""//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`""")
+_GO_IDENT = r"[A-Za-z_]\w*"
+_GO_OPEN = re.compile(
+    r"(?<![\w.])(?P<handle>" + _GO_IDENT + r")"
+    r"\s*(?:,\s*(?P<error>" + _GO_IDENT + r"))?\s*(?::=|=)\s*"
+    r"(?P<api>os\.(?:OpenFile|Open|Create)|net\.(?:Dial|Listen)|http\.(?:Get|Post|Do))\s*\("
+)
+
+
+def go_resource_findings(source):
+    """Credit only immediate cleanup on the successful acquisition path.
+
+    This is a bounded lexical heuristic, not complete Go control-flow analysis.
+    Conditional, sibling-scope, or delayed closes remain findings for review.
+    """
+    code = _GO_TOKEN.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m[0]), source)
+    for m in _GO_OPEN.finditer(code):
+        handle, error, api = m["handle"], m["error"], m["api"]
+        call_end = _end(code, m.end() - 1, "(", ")")
+        cleaned = False
+        if call_end is not None and handle != "_":
+            close = (r"defer[ \t]+" + re.escape(handle) + r"\s*\.\s*" +
+                     (r"Body\s*\.\s*" if api.startswith("http.") else "") +
+                     r"Close\s*\(\s*\)[ \t]*(?=;|\r?\n|\}|$)")
+            # A statement boundary is required after the acquisition. The
+            # optional checked-error branch must return immediately and have
+            # no else branch before the unconditional defer.
+            boundary = r"(?:[ \t]*;\s*|[ \t]*\r?\n\s*)"
+            tail = code[call_end + 1:]
+            cleaned = bool(re.match(boundary + close, tail))
+            if not cleaned and error and error != "_":
+                guard = (r"if[ \t]+" + re.escape(error) +
+                         r"\s*!=\s*nil\s*\{\s*return\b[^{};\n]*"
+                         r"(?:;[ \t]*)?\s*\}")
+                cleaned = bool(re.match(boundary + guard + boundary + close, tail))
+        if not cleaned:
+            desc = {"os": "os.Open/Create", "net": "net.Dial/Listen",
+                    "http": "http.Get/Post"}[api.split(".")[0]]
+            target = handle + (".Body" if api.startswith("http.") else "")
+            yield {"line": source.count("\n", 0, m.start()) + 1,
+                   "column": m.start() - source.rfind("\n", 0, m.start()),
+                   "issue": f"Potential resource leak (Go): {desc} result '{handle}' opened without a subsequent 'defer {target}.Close()'."}
