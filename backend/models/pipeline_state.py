@@ -9,6 +9,7 @@ class PipelineState(TypedDict, total=False):
     dependency_findings: list
     static_findings: list
     scanners_failed: NotRequired[bool]
+    dependency_scan_notes: NotRequired[list[str]]
     scanner_notes: NotRequired[list]
     baseline_test_status: NotRequired[str]
     baseline_test_suites: NotRequired[list]

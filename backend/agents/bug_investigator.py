@@ -24,8 +24,9 @@ async def agent_bug_investigator(state: PipelineState):
 
     # Collect test contracts before planning, using bounded, network-isolated
     # executions. Preparation never executes project install scripts.
-    from tools.test_evidence import collect_baseline_evidence, anchor_finding_symbols, BASELINE_TOOLS
-    baseline_update = collect_baseline_evidence(repo_local_path, static_findings, state.get("scanner_notes") or [])
+    from tools.test_evidence import collect_baseline_evidence, anchor_finding_symbols, BASELINE_TOOLS, is_test_file
+    notes = list(dict.fromkeys(list(state.get("scanner_notes") or []) + list(state.get("dependency_scan_notes") or [])))
+    baseline_update = collect_baseline_evidence(repo_local_path, static_findings, notes)
     static_findings = baseline_update.get("static_findings", static_findings)
 
     all_findings = anchor_finding_symbols(repo_local_path, static_findings + dependency_findings)
@@ -49,6 +50,7 @@ async def agent_bug_investigator(state: PipelineState):
         print(f"[BugInvestigator] Repository RAG UNAVAILABLE or failed: {rag_status.get('error', 'Not indexed')}")
 
     if not all_findings and not GROQ_API_KEYS:
+        baseline_update.setdefault("scanner_notes", []).append("Supplemental LLM review not run: no configured LLM credentials. Zero findings are not a security certification.")
         return {**baseline_update, "investigated_issues": [], "dismissed_findings": [], "uninvestigated_findings": [], "rag_status": rag_status}
 
     if not all_findings:
@@ -74,6 +76,7 @@ async def agent_bug_investigator(state: PipelineState):
                 ):
                     source_files.append(os.path.join(root, file))
 
+        baseline_update.setdefault("scanner_notes", []).append(f"Supplemental LLM review is bounded to {min(len(source_files), 5)} of {len(source_files)} source files (first 5000 characters each). Zero findings are not a security certification.")
         # Prevent context overflow by limiting file count
         for file_path in source_files[:5]:
             try:
@@ -144,7 +147,6 @@ If no bugs, return: {{"found": false}}"""
                                              "severity": "low", "category": "quality", "affected_files": [file_path],
                                              "original_finding": finding, "remediation_mode": "manual_review"})
                 continue
-            from tools.test_evidence import is_test_file
             paths = []
             for module in identity[1]:
                 for candidate in (module.replace(".", "/") + ".py", module.replace(".", "/") + "/__init__.py"):
@@ -173,6 +175,26 @@ If no bugs, return: {{"found": false}}"""
         # A scanner-confirmed execution sink does not become safe just because
         # the model asserts it is a demo or its callers are not statically visible.
         execution_sink = identity and identity[0] in {"dynamic-eval", "shell-execution", "redos"}
+        # Randomness used for simulation is not inherently a vulnerability.
+        # Keep unproven security contexts visible without changing behavior.
+        if finding.get("tool") == "bandit" and finding.get("rule") == "B311":
+            investigated_issues.append({"id": idx, "description": issue_desc,
+                                        "severity": finding.get("severity", "low"), "category": "security",
+                                        "affected_files": [file_path], "original_finding": finding,
+                                        "remediation_mode": "manual_review", "review_required": True,
+                                        "remediation_reason": "Confirm whether randomness protects a security boundary. Ordinary simulation/sampling does not require cryptographic randomness."})
+            continue
+
+        # Test files are protected verification contracts, not lint repair targets.
+        if (finding.get("tool") == "pylint" and str(finding.get("rule", "")).lower() == "w0611"
+                and is_test_file(file_path)):
+            investigated_issues.append({"id": idx, "description": issue_desc,
+                                        "severity": finding.get("severity", "low"), "category": "quality",
+                                        "affected_files": [file_path], "original_finding": finding,
+                                        "remediation_mode": "manual_review",
+                                        "remediation_reason": "Test files are preserved as verification contracts; review unused imports separately."})
+            continue
+
         # Credential/hash findings cannot be declared safe from a model's
         # "demo only" assertion. Keep these visible for human review rather
         # than automatically changing credential/authentication contracts.

@@ -44,7 +44,8 @@ def rollback_dependencies(state, manifests, reason):
     for issue in state.get("investigated_issues", []):
         issue = dict(issue)
         if set(issue.get("affected_files", [])) & set(manifests):
-            issue.update(remediation_mode="manual_review", remediation_reason=reason)
+            if issue.get("remediation_mode") != "manual_review":
+                issue.update(remediation_mode="manual_review", remediation_reason=reason)
             blocked_ids.add(issue.get("id"))
         issues.append(issue)
     patches = []
@@ -61,3 +62,59 @@ def rollback_dependencies(state, manifests, reason):
         "dependency_blocked_files": sorted(set(state.get("dependency_blocked_files", [])) | set(manifests)),
         "pr_error": "",
     }
+
+
+def recover_uv_subset(state, manifest, proposals, resolve):
+    """Retry a fresh batch of 2–4 authorized pins after explicit resolver conflict.
+
+    Keep a single original-to-final lock journal; abort on infrastructure errors.
+    """
+    from tools.patch_applier import apply_patch
+    from tools.repair_scope import apply_scoped_patch
+    from tools.uv_lock_repair import LockResolutionConflict, lock_journal, validate_lock
+
+    repo = state["repo_local_path"]
+    lock = str(PurePosixPath(manifest).parent / "uv.lock")
+    baseline = state.get("manifest_originals", {}).get(manifest, {})
+    if not (2 <= len(proposals) <= 4 and manifest in baseline and lock in baseline):
+        return None
+    if any(p.get("file") != manifest or not p.get("applied") or not p.get("patch_text") for p in proposals):
+        return None
+    ids = {str(p.get("patch_id")) for p in proposals}
+    if len(ids) != len(proposals):
+        return None
+    findings = {str(i.get("id")): i.get("original_finding", {}) for i in state.get("investigated_issues", [])}
+    if any(findings.get(i, {}).get("ecosystem") != "PyPI" or not findings[i].get("recommended_version") for i in ids):
+        return None
+
+    def restore(snapshot):
+        for path in (manifest, lock):
+            with open_safe(repo, path, "w", encoding="utf-8", newline="") as stream:
+                stream.write(snapshot[path])
+
+    restore(baseline)
+    kept = []
+    current = dict(baseline)
+    try:
+        for proposal in proposals:
+            patch = dict(proposal)
+            result = apply_scoped_patch(apply_patch, state, patch["patch_text"], repo, manifest, patch["patch_id"])
+            if not result["success"]:
+                raise RuntimeError("Previously authorized pin could not be replayed.")
+            try:
+                resolve(repo, manifest)
+            except LockResolutionConflict:
+                restore(current)
+                patch.update(applied=False, excluded_from_validation=True,
+                             error="The proposed dependency versions could not produce a compatible lockfile for this pin; prior compatible pins retained.")
+            else:
+                current = {path: safe_read_text(repo, path) for path in (manifest, lock)}
+            kept.append(patch)
+        if not any(p["applied"] for p in kept) or validate_lock(current[lock]) == validate_lock(baseline[lock]):
+            restore(baseline)
+            return None
+        kept.append(lock_journal(lock, baseline[lock], current[lock]))
+        return kept
+    except Exception:
+        restore(baseline)
+        return None

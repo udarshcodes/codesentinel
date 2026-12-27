@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+import shutil
 from tools.safe_repo import safe_walk, safe_read_text, safe_path_exists, open_safe
 import tempfile
 from models.pipeline_state import PipelineState
@@ -20,8 +21,7 @@ async def agent_repo_mapper(state: PipelineState):
     if not re.match(
         r"^https://github\.com/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+(?:\.git)?$", repo_url
     ):
-        print(f"Invalid or unsafe repository URL: {repo_url}")
-        return {"repo_local_path": "", "knowledge_graph": {}}
+        raise ValueError("Invalid or unsupported GitHub repository URL.")
 
     temp_base = os.getenv("TEMP_REPO_PATH", "/tmp/repos")
     os.makedirs(temp_base, exist_ok=True)
@@ -77,9 +77,9 @@ async def agent_repo_mapper(state: PipelineState):
             print(f"Warning: Failed to get tracked files via git ls-files: {e}")
             tracked_files = None
 
-    except Exception as e:
-        print(f"Error cloning repository: {e}")
-        return {"repo_local_path": "", "knowledge_graph": {}}
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise RuntimeError("Repository clone or checkout failed; no repository analysis was performed.") from None
 
     # 2. Walk directory to find extensions, dependency files, and build context
     extensions = {}

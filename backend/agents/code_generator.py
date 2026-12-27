@@ -365,7 +365,7 @@ Current file content:
                     new_patches.append(lock_patch)
             except Exception as error:
                 lock_errors.append(manifest)
-    from tools.uv_lock_repair import synchronize_uv_lock
+    from tools.uv_lock_repair import synchronize_uv_lock, LockResolutionConflict
     python_manifests = {p["file"] for p in list(patches) + new_patches
                         if p.get("applied") and p.get("file", "").endswith("pyproject.toml")}
     for manifest in sorted(python_manifests):
@@ -375,7 +375,18 @@ Current file content:
                 lock_patch = synchronize_uv_lock(repo_local_path, manifest)
                 if lock_patch:
                     new_patches.append(lock_patch)
-            except Exception as error:
+            except LockResolutionConflict:
+                from tools.dependency_transaction import recover_uv_subset
+                previous = any(p.get("applied") and p.get("file") == manifest for p in patches)
+                proposed = [p for p in new_patches if p.get("file") == manifest and p.get("applied")]
+                recovered = None if previous else recover_uv_subset(
+                    {**state, "manifest_originals": originals}, manifest, proposed, synchronize_uv_lock)
+                if recovered is None:
+                    lock_errors.append(manifest)
+                else:
+                    selected = {id(p) for p in proposed}
+                    new_patches = [p for p in new_patches if id(p) not in selected] + recovered
+            except Exception:
                 lock_errors.append(manifest)
     result = {
         "patches": list(patches) + new_patches,
@@ -383,6 +394,14 @@ Current file content:
         "touched_symbols": touched_symbols,
         "manifest_originals": originals,
     }
+    subset_rejected = {str(p.get("patch_id")) for p in new_patches if p.get("excluded_from_validation")
+                       and "prior compatible pins retained" in p.get("error", "")}
+    if subset_rejected:
+        result["investigated_issues"] = [
+            {**issue, "remediation_mode": "manual_review",
+             "remediation_reason": "This candidate could not resolve alongside compatible retained pins; review a coordinated upgrade."}
+            if str(issue.get("id")) in subset_rejected else issue for issue in investigated_issues]
+        result["repair_plan"] = [plan for plan in repair_plan if str(plan.get("issue_id")) not in subset_rejected]
     if lock_errors:
         result.update(rollback_dependencies(
             {**state, **result}, lock_errors,
