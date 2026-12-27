@@ -13,8 +13,8 @@ async def agent_dependency_analyzer(state: PipelineState):
     repo_local_path = state.get("repo_local_path", "")
     findings = []
 
-    if not repo_local_path:
-        return {"dependency_findings": findings, "osv_failed": False}
+    if not repo_local_path or not os.path.isdir(repo_local_path):
+        raise RuntimeError("Repository checkout unavailable; dependency analysis was not performed.")
 
     dependencies = []
 
@@ -481,8 +481,8 @@ async def agent_dependency_analyzer(state: PipelineState):
             {
                 "file": file_name,
                 "issue": f"Vulnerable dependency: {dep['name']} {dep['version']}. CVEs: {', '.join(cve_ids)}. " +
-                         (f"Verified compatible update: {safe_releases[dependency_key(dep)]}." if dependency_key(dep) in safe_releases else
-                          "No compatible clean update was verified; manual review is required."),
+                         (f"Registry/OSV candidate (compatibility not yet tested): {safe_releases[dependency_key(dep)]}." if dependency_key(dep) in safe_releases else
+                          "No clean same-major candidate was verified; manual review is required."),
                 "cve": ", ".join(cve_ids),
                 "package": dep["name"],
                 "severity": highest_severity,
@@ -512,7 +512,11 @@ async def agent_dependency_analyzer(state: PipelineState):
     if osv_failed:
         raise RuntimeError("OSV vulnerability scanning failed or was unavailable (Failing closed).")
 
-    result = {"dependency_findings": findings, "osv_failed": osv_failed}
+    unknown_count = sum(dep["version"] in ("unknown", "latest", "*", "") for dep in dependencies)
+    notes = [f"Dependency coverage: {len(dependencies) - unknown_count} of {len(dependencies)} discovered dependency declarations had concrete versions checked by OSV."]
+    if unknown_count:
+        notes.append(f"{unknown_count} dependency declaration(s) lacked concrete versions; their vulnerability status is unknown.")
+    result = {"dependency_findings": findings, "osv_failed": osv_failed, "dependency_scan_notes": notes}
     if state.get("_collect_scan_coverage") is True:
         result["clean_dependency_pins"] = [
             (dep.get("file"), dep["ecosystem"], dep["name"], dep["version"])

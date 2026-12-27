@@ -10,6 +10,8 @@ def describe_rejected_attempts(patches):
     contain credentials or arbitrary repository text.
     """
     reasons = (
+        ("The proposed dependency versions could not produce a compatible lockfile for this pin", "Dependency constraint conflict; compatible pins retained"),
+        ("The proposed dependency versions could not produce", "Dependency lock regeneration failed; original dependencies restored"),
         ("Search block not found", "Search anchor not found in current source"),
         ("Ambiguous", "Search anchor is ambiguous"),
         ("Malformed SEARCH/REPLACE", "Malformed search/replace proposal"),

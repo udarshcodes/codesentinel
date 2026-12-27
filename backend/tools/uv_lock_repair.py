@@ -75,6 +75,17 @@ def validate_lock(text):
     return data
 
 
+class LockResolutionConflict(RuntimeError):
+    """Resolver reported incompatible constraints, not an infrastructure failure."""
+
+
+def lock_journal(target, original, generated):
+    patch = '<<<SEARCH>>>\n' + original.strip('\n') + '\n<<<REPLACE>>>\n' + generated.strip('\n') + '\n'
+    return {'patch_id': 'lockfile:' + target, 'file': target, 'applied': True, 'patch_text': patch,
+            'diff': ''.join(difflib.unified_diff(original.splitlines(True), generated.splitlines(True),
+                                              fromfile=target, tofile=target)), 'generated_by': 'uv'}
+
+
 def synchronize_uv_lock(repo, manifest_path):
     relative = PurePosixPath(manifest_path.replace('\\', '/'))
     if relative.name != 'pyproject.toml':
@@ -115,14 +126,15 @@ def synchronize_uv_lock(repo, manifest_path):
         finally:
             subprocess.run(['docker', 'rm', '-f', container], env=environment, capture_output=True, timeout=15)
         if result.returncode:
-            raise RuntimeError('uv lock regeneration failed: ' + (result.stdout + result.stderr)[-4000:])
+            diagnostic = (result.stdout + result.stderr).lower()
+            if 'no solution found' in diagnostic or 'requirements are unsatisfiable' in diagnostic:
+                raise LockResolutionConflict('uv could not resolve compatible dependency constraints.')
+            raise RuntimeError('uv lock regeneration failed (resolver or environment unavailable).')
         generated = (workspace / 'uv.lock').read_text(encoding='utf-8')
         if validate_lock(generated) == original_data:
             return None
-    patch = '<<<SEARCH>>>\n' + original.strip('\n') + '\n<<<REPLACE>>>\n' + generated.strip('\n') + '\n'
-    result = apply_patch(patch, repo, target)
+    journal = lock_journal(target, original, generated)
+    result = apply_patch(journal['patch_text'], repo, target)
     if not result['success']:
         raise RuntimeError('Cannot journal generated uv lock: ' + result['stderr'])
-    return {'patch_id': 'lockfile:' + target, 'file': target, 'applied': True, 'patch_text': patch,
-            'diff': ''.join(difflib.unified_diff(original.splitlines(True), generated.splitlines(True),
-                                              fromfile=target, tofile=target)), 'generated_by': 'uv'}
+    return journal

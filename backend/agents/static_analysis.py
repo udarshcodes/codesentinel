@@ -42,8 +42,9 @@ async def agent_static_analysis(state: PipelineState):
 
     scanner_notes = ["Semgrep uses the bundled baseline rules; this is not exhaustive security coverage."]
 
-    if not repo_local_path or not os.path.exists(repo_local_path):
-        return {"static_findings": findings, "scanners_failed": scanners_failed}
+    if not repo_local_path or not os.path.isdir(repo_local_path):
+        record_failure("Repository", "Checkout unavailable; no source was scanned.")
+        return {"static_findings": findings, "scanners_failed": True, "scanner_notes": scanner_notes, "scanner_failures": scanner_failures}
 
     has_python = any(file.endswith(".py") for _, _, files, _ in safe_walk(repo_local_path) for file in files)
     if not has_python:
@@ -114,6 +115,18 @@ async def agent_static_analysis(state: PipelineState):
                     is_test = any(part in ("tests", "test") for part in file_path.replace("\\", "/").split("/")) or os.path.basename(file_path).startswith("test_") or os.path.basename(file_path).endswith("_test.py")
                     if hit.get("test_id") == "B101" and is_test:
                         continue
+                    if hit.get("test_id") == "B105" and str(hit.get("issue_severity", "")).upper() == "LOW":
+                        from tools.credential_evidence import literal_credential_file_path
+                        try:
+                            source = safe_read_text(repo_local_path, file_path, max_bytes=500000)
+                            if len(source) < 500000 and literal_credential_file_path(source, hit.get("line_number")):
+                                findings.append({"file": file_path, "issue": "Literal credential-file path (not the credential contents); review file permissions and storage.",
+                                                 "rule": "credential-file-path", "tool": "bandit", "severity": "LOW",
+                                                 "line": hit.get("line_number"), "category": "quality",
+                                                 "remediation_mode": "manual_review"})
+                                continue
+                        except (OSError, ValueError):
+                            pass
                     findings.append(
                         {
                             "file": file_path,
