@@ -188,22 +188,7 @@ async def heartbeat_loop(cancel_event: asyncio.Event, main_task: asyncio.Task):
                 main_task.cancel()
                 break
 
-async def run_worker():
-    validate_env()
-
-    from tools.sandbox_runner import check_sandbox_capabilities
-    try:
-        check_sandbox_capabilities()
-    except Exception as error:
-        # Startup failures happen before the graph/heartbeat exception handlers.
-        try:
-            await post_event("FAILED", "pipeline_error", {"error": f"Sandbox startup failed: {error}"})
-        except Exception:
-            print("Failed to report sandbox startup failure to the backend.")
-        raise
-
-    print(f"Starting worker for task {TASK_ID} on {REPO_URL}")
-
+async def _fetch_existing_state():
     # Try to fetch existing pipeline state (this also validates the worker attempt!)
     existing_state = None
     fetch_attempts = 0
@@ -256,34 +241,10 @@ async def run_worker():
     if fetch_attempts >= 3 and not existing_state:
         print("CRITICAL: Failed to fetch state after 3 attempts. Terminating safely.")
         sys.exit(1)
+    return existing_state
 
-    # Create a cancellation event for the heartbeat loop to signal the main execution
-    cancel_event = asyncio.Event()
-    
-    # Start heartbeat after confirming we are the valid worker, passing the current task
-    main_task = asyncio.current_task()
-    heartbeat_task = asyncio.create_task(heartbeat_loop(cancel_event, main_task))
 
-    is_resume = bool(existing_state)
-
-    print(f"Diagnostics - Task: {TASK_ID}")
-    print(f"Diagnostics - Is Resume: {is_resume}")
-    if is_resume:
-        print(f"Diagnostics - Persisted Status: {existing_state.get('status')}")
-        print(f"Diagnostics - Last Node: {existing_state.get('last_completed_node')}")
-        print(f"Diagnostics - LLM Cooldown Active: {bool(existing_state.get('llm_waiting_state'))}")
-        print(f"Diagnostics - Approval Pending: {bool(existing_state.get('awaiting_approval'))}")
-    else:
-        print("Diagnostics - Fresh Task")
-
-    if not is_resume:
-        await post_event("STARTING", "pipeline_started", {"repo_url": REPO_URL})
-    else:
-        # A resumed task is currently in DISPATCHING state in the orchestrator.
-        # Transition back into RUNNING (which is valid from DISPATCHING) before executing agents.
-        # Do not emit STARTING, as STARTING -> WAITING_FOR_APPROVAL is an invalid transition.
-        await post_event("RUNNING", "pipeline_resumed", {"repo_url": REPO_URL})
-
+async def _initialize_worker_state(existing_state):
     if existing_state:
         state = existing_state
         if state.get("llm_waiting_state"):
@@ -425,6 +386,55 @@ async def run_worker():
             "dependency_graph": {},
             "last_completed_node": "",
         }
+    return state
+
+
+async def run_worker():
+    validate_env()
+
+    from tools.sandbox_runner import check_sandbox_capabilities
+    try:
+        check_sandbox_capabilities()
+    except Exception as error:
+        # Startup failures happen before the graph/heartbeat exception handlers.
+        try:
+            await post_event("FAILED", "pipeline_error", {"error": f"Sandbox startup failed: {error}"})
+        except Exception:
+            print("Failed to report sandbox startup failure to the backend.")
+        raise
+
+    print(f"Starting worker for task {TASK_ID} on {REPO_URL}")
+
+    existing_state = await _fetch_existing_state()
+
+    # Create a cancellation event for the heartbeat loop to signal the main execution
+    cancel_event = asyncio.Event()
+
+    # Start heartbeat after confirming we are the valid worker, passing the current task
+    main_task = asyncio.current_task()
+    heartbeat_task = asyncio.create_task(heartbeat_loop(cancel_event, main_task))
+
+    is_resume = bool(existing_state)
+
+    print(f"Diagnostics - Task: {TASK_ID}")
+    print(f"Diagnostics - Is Resume: {is_resume}")
+    if is_resume:
+        print(f"Diagnostics - Persisted Status: {existing_state.get('status')}")
+        print(f"Diagnostics - Last Node: {existing_state.get('last_completed_node')}")
+        print(f"Diagnostics - LLM Cooldown Active: {bool(existing_state.get('llm_waiting_state'))}")
+        print(f"Diagnostics - Approval Pending: {bool(existing_state.get('awaiting_approval'))}")
+    else:
+        print("Diagnostics - Fresh Task")
+
+    if not is_resume:
+        await post_event("STARTING", "pipeline_started", {"repo_url": REPO_URL})
+    else:
+        # A resumed task is currently in DISPATCHING state in the orchestrator.
+        # Transition back into RUNNING (which is valid from DISPATCHING) before executing agents.
+        # Do not emit STARTING, as STARTING -> WAITING_FOR_APPROVAL is an invalid transition.
+        await post_event("RUNNING", "pipeline_resumed", {"repo_url": REPO_URL})
+
+    state = await _initialize_worker_state(existing_state)
 
     final_pr_url = ""
     final_pr_error = ""

@@ -80,6 +80,252 @@ async def agent_validator(state: PipelineState):
         return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence(),
                 'retry_count': state.get('retry_count', 0) + int(syntax_failure)}
 
+    (all_passed, logs_list, failed_issue_ids, rejected_issue_ids, rejected_repairs, passed_files, deferred_files, covered_projects, latest_attempts, validation_attempts) = _validate_patch_files(repo_local_path, patches)
+
+    # Build verification stage
+    build_passed = True
+    pkg_paths = [os.path.join(repo_local_path, path) for path in node_manifest_paths(repo_local_path)]
+
+    for pkg_path in pkg_paths:
+        build_cwd = os.path.dirname(pkg_path)
+        try:
+            pkg = json.loads(safe_read_text(repo_local_path, os.path.relpath(pkg_path, repo_local_path)))
+
+            from tools.node_dependencies import prepare_node_dependencies
+            prepared = prepare_node_dependencies(build_cwd)
+            res = {"status": "SUCCESS" if prepared["status"] == "ready" else "FAILED",
+                   "stdout": "", "stderr": prepared.get("error", "")}
+
+            if res["status"] != "SUCCESS":
+                diagnostic = res.get("stdout", "") + "\n" + res.get("stderr", "")
+                changed_manifests = [p for p in latest_attempts.values() if p.get("applied") and
+                                     p.get("file", "").replace("\\", "/") in {
+                                         os.path.relpath(pkg_path, repo_local_path).replace("\\", "/"),
+                                         os.path.relpath(os.path.join(build_cwd, "package-lock.json"), repo_local_path).replace("\\", "/")}]
+                repair_conflict = bool(changed_manifests) and any(code in diagnostic for code in ("ERESOLVE", "ETARGET"))
+                result = {"passed": False, "infrastructure_error": not repair_conflict, "suite_failed": True,
+                          "build_failed": False, "files_passed": len(passed_files), "files_validated": len({p.get("file") for p in latest_attempts.values() if p.get("file")}),
+                          "failed_issue_ids": [p.get("patch_id") for p in changed_manifests] if repair_conflict else [], "tests_executed": False,
+                          "logs": "Node dependency preparation failed. A synchronized npm lockfile with supported registry packages is required.\n" +
+                                  (res.get("stdout", "") + "\n" + res.get("stderr", ""))[-6000:]}
+                return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence()}
+
+            project_built = False
+            if "scripts" in pkg and "build" in pkg["scripts"]:
+                res = run_sandboxed_subprocess(
+                    ["npm", "run", "build"],
+                    cwd=build_cwd,
+                    timeout=60
+                )
+                if res["status"] != "SUCCESS":
+                    build_passed = False
+                    logs_list.append(f"[{res['status']}] Build verification failed (npm run build in {build_cwd}):\n{res['stderr'][:500]}")
+                    all_passed = False
+                else:
+                    logs_list.append(f"[PASSED] Build verification passed (npm run build in {build_cwd})")
+                    project_built = True
+            if "lint" in pkg.get("scripts", {}) and build_passed:
+                lint = run_sandboxed_subprocess(["npm", "run", "lint"], cwd=build_cwd, timeout=60)
+                logs_list.append(f"[{lint['status']}] Lint verification (npm run lint in {build_cwd}):\n" +
+                                 (lint.get("stdout", "") + "\n" + lint.get("stderr", ""))[-6000:])
+                if lint["status"] != "SUCCESS":
+                    build_passed = False
+                    all_passed = False
+            if project_built and build_passed:
+                covered_projects.add(("node", os.path.abspath(build_cwd)))
+        except Exception as e:
+            logs_list.append(f"[ERROR] package.json build error in {build_cwd}: {e}")
+            build_passed = False
+            all_passed = False
+
+    # A dependency-only pyproject describes an app, not necessarily a package.
+    python_package = safe_path_exists(repo_local_path, "setup.py")
+    if safe_path_exists(repo_local_path, "pyproject.toml"):
+        try:
+            try:
+                import tomllib
+            except ImportError:
+                import tomli as tomllib
+            project_config = tomllib.loads(safe_read_text(repo_local_path, "pyproject.toml"))
+            python_package = python_package or "build-system" in project_config
+        except Exception as error:
+            logs_list.append(f"[ERROR] Invalid pyproject.toml: {error}")
+            build_passed = False
+            all_passed = False
+    if python_package:
+        res = run_sandboxed_subprocess(
+            ["python", "-m", "build"],
+            cwd=repo_local_path,
+            timeout=60
+        )
+        if res["status"] != "SUCCESS":
+            build_passed = False
+            logs_list.append(f"[{res['status']}] Build verification failed (python -m build):\n{res['stderr'][:500]}")
+            all_passed = False
+        else:
+            logs_list.append("[PASSED] Build verification passed (python -m build)")
+
+    if os.path.exists(os.path.join(repo_local_path, "pom.xml")):
+        res = run_sandboxed_subprocess(
+            ["mvn", "package", "-DskipTests"],
+            cwd=repo_local_path,
+            timeout=60
+        )
+        if res["status"] != "SUCCESS":
+            build_passed = False
+            logs_list.append(f"[{res['status']}] Build verification failed (mvn package):\n{res['stdout'][-500:]}")
+            all_passed = False
+        else:
+            logs_list.append("[PASSED] Build verification passed (mvn package)")
+            covered_projects.add(("java", os.path.abspath(repo_local_path)))
+
+    if os.path.exists(os.path.join(repo_local_path, "build.gradle")) or os.path.exists(os.path.join(repo_local_path, "build.gradle.kts")):
+        gradle_cmd = ["./gradlew", "assemble"] if os.path.exists(os.path.join(repo_local_path, "gradlew")) else ["gradle", "assemble"]
+        res = run_sandboxed_subprocess(
+            gradle_cmd,
+            cwd=repo_local_path,
+            timeout=60
+        )
+        if res["status"] != "SUCCESS":
+            build_passed = False
+            logs_list.append(f"[{res['status']}] Build verification failed ({' '.join(gradle_cmd)}):\n{res['stdout'][-500:]}")
+            all_passed = False
+        else:
+            logs_list.append(f"[PASSED] Build verification passed ({' '.join(gradle_cmd)})")
+            covered_projects.add(("java", os.path.abspath(repo_local_path)))
+
+    if os.path.exists(os.path.join(repo_local_path, "go.mod")):
+        res = run_sandboxed_subprocess(
+            ["go", "build", "./..."],
+            cwd=repo_local_path,
+            timeout=120
+        )
+        if res["status"] != "SUCCESS":
+            build_passed = False
+            logs_list.append(f"[{res['status']}] Build verification failed (go build):\n{res['stderr'][:500]}")
+            all_passed = False
+        else:
+            logs_list.append("[PASSED] Build verification passed (go build)")
+
+    if os.path.exists(os.path.join(repo_local_path, "Cargo.toml")):
+        res = run_sandboxed_subprocess(
+            ["cargo", "build"],
+            cwd=repo_local_path,
+            timeout=120
+        )
+        if res["status"] != "SUCCESS":
+            build_passed = False
+            logs_list.append(f"[{res['status']}] Build verification failed (cargo build):\n{res['stderr'][:500]}")
+            all_passed = False
+        else:
+            logs_list.append("[PASSED] Build verification passed (cargo build)")
+            covered_projects.add(("rust", os.path.abspath(repo_local_path)))
+
+    for file, deferred in deferred_files.items():
+        if deferred["project"] in covered_projects:
+            passed_files.add(file)
+            logs_list.append(f"[PASSED] {file} - validated by configured project build/lint")
+        else:
+            all_passed = False
+            failed_issue_ids.extend(deferred["ids"])
+            logs_list.append(f"[UNAVAILABLE] {file} - no successful configured project build covered this file")
+
+    test_logs, suite_failed, test_suites, suite_failure_logs, all_passed = _run_project_test_suites(state, repo_local_path, pkg_paths, build_passed, all_passed)
+
+    investigated_issues = state.get("investigated_issues", [])
+    from tools.test_evidence import collection_import_patch_ids, failed_patch_ids, suite_failure_targets, bounded_diagnostics
+    issue_failure_context = {}
+    for label, failure in suite_failure_logs:
+        ids = failed_patch_ids(repo_local_path, failure, latest_attempts.values(), investigated_issues, suite=label)
+        if label == 'Python':
+            ids = list(dict.fromkeys(ids + collection_import_patch_ids(repo_local_path, failure, patches)))
+        failed_issue_ids.extend(ids)
+        targets = suite_failure_targets(repo_local_path, failure, suite=label)
+        for issue_id in ids:
+            issue = next((item for item in investigated_issues if str(item.get("id")) == str(issue_id)), {})
+            finding = issue.get("original_finding", {})
+            symbol = (finding.get("test_evidence") or {}).get("symbol") or finding.get("symbol")
+            file = next((patch.get("file") for patch in latest_attempts.values() if patch.get("patch_id") == issue_id), None)
+            relevant = [target for target in targets if target["file"] == file and (not symbol or target["symbol"] == symbol)]
+            if relevant:
+                issue_failure_context.setdefault(issue_id, []).append(f"[{label}] " + json.dumps(relevant)[:8000])
+    # Syntax/build and test evidence can overlap. Do not attribute an unrelated
+    # suite failure to whichever file happened to be the last patch.
+    # Rejected proposals are not workspace failures, but are still incomplete repairs.
+    workspace_validated = all_passed and build_passed and not suite_failed and bool(passed_files)
+    failed_issue_ids = list(dict.fromkeys(i for i in failed_issue_ids + rejected_issue_ids if i is not None))
+    all_passed = all_passed and not rejected_repairs
+    retry_count = state.get("retry_count", 0)
+    unresolvable = False
+    unresolvable_fixes = list(state.get("unresolvable_fixes", []))
+    touched_symbols = dict(state.get("touched_symbols", {}))
+    if not all_passed or not build_passed or suite_failed:
+        failed_test_logs = "\n".join(f"[{suite['name']}]\n{suite['logs']}" for suite in test_suites
+                                     if suite["status"] not in {"SUCCESS", "NO_TESTS"})
+        failure_summary = "\n".join(logs_list) + "\nFailed test results:\n" + failed_test_logs
+        for issue_id in failed_issue_ids:
+            key = issue_id if issue_id in touched_symbols else str(issue_id)
+            if key in touched_symbols:
+                details = "\n".join(issue_failure_context.get(issue_id, []))
+                original_reason = touched_symbols[key].get("last_failure_reason") or ""
+                if issue_id in rejected_issue_ids and original_reason:
+                    continue
+                touched_symbols[key] = {**touched_symbols[key], "last_failure_reason":
+                                        details + "\n" + bounded_diagnostics(failure_summary, 4000) if details else bounded_diagnostics(failure_summary, 12000)}
+        retry_count += 1
+        unresolvable = retry_count >= 3
+        if unresolvable:
+            unresolvable_fixes = list(dict.fromkeys(unresolvable_fixes + failed_issue_ids))
+
+    new_validation_results = list(validation_results)
+    files_validated = len({p.get("file") for p in validation_attempts})
+    files_passed = len(passed_files)
+
+    last_patch_id = patches[-1].get("patch_id", 0) if patches else 0
+
+    issue = next((i for i in investigated_issues if i.get("id") == last_patch_id), {})
+    issue_desc = issue.get("description", str(issue))
+
+    new_validation_results.append(
+        {
+            "patch_id": last_patch_id,
+            "passed": all_passed,
+            "workspace_validated": workspace_validated,
+            "rejected_issue_ids": [i for i in rejected_issue_ids if i is not None],
+            "unresolvable": unresolvable,
+            "logs": "\n".join(logs_list) + "\n\nTest Results:\n" + test_logs,
+            "files_validated": files_validated,
+            "files_passed": files_passed,
+            "failed_issue_ids": failed_issue_ids,
+            "build_failed": not build_passed,
+            "suite_failed": suite_failed,
+            "tests_executed": any(suite["status"] == "SUCCESS" for suite in test_suites) and not suite_failed,
+            "test_suites": test_suites,
+            "retryable_failures": bool(failed_issue_ids),
+            "issue_description": issue_desc,
+        }
+    )
+
+    security_clean = workspace_validated and state.get("security_verified", False)
+    confidence = calculate_pipeline_confidence(
+        state,
+        tests_passed=files_passed,
+        tests_total=files_validated,
+        security_clean=security_clean,
+        chroma_score=0.0,
+    )
+
+    return {
+        "validation_results": new_validation_results,
+        "confidence_score": confidence,
+        "unresolvable_fixes": unresolvable_fixes,
+        "retry_count": retry_count,
+        "touched_symbols": touched_symbols,
+        **(invalidated_security_evidence() if not workspace_validated else {}),
+    }
+
+
+def _validate_patch_files(repo_local_path, patches):
     all_passed = True
     logs_list = []
     failed_issue_ids = []
@@ -267,155 +513,10 @@ async def agent_validator(state: PipelineState):
             all_passed = False
         elif any("[PASSED]" in log for log in file_logs):
             passed_files.add(target_file)
+    return (all_passed, logs_list, failed_issue_ids, rejected_issue_ids, rejected_repairs, passed_files, deferred_files, covered_projects, latest_attempts, validation_attempts)
 
-    # Build verification stage
-    build_passed = True
-    pkg_paths = [os.path.join(repo_local_path, path) for path in node_manifest_paths(repo_local_path)]
 
-    for pkg_path in pkg_paths:
-        build_cwd = os.path.dirname(pkg_path)
-        try:
-            pkg = json.loads(safe_read_text(repo_local_path, os.path.relpath(pkg_path, repo_local_path)))
-
-            from tools.node_dependencies import prepare_node_dependencies
-            prepared = prepare_node_dependencies(build_cwd)
-            res = {"status": "SUCCESS" if prepared["status"] == "ready" else "FAILED",
-                   "stdout": "", "stderr": prepared.get("error", "")}
-
-            if res["status"] != "SUCCESS":
-                diagnostic = res.get("stdout", "") + "\n" + res.get("stderr", "")
-                changed_manifests = [p for p in latest_attempts.values() if p.get("applied") and
-                                     p.get("file", "").replace("\\", "/") in {
-                                         os.path.relpath(pkg_path, repo_local_path).replace("\\", "/"),
-                                         os.path.relpath(os.path.join(build_cwd, "package-lock.json"), repo_local_path).replace("\\", "/")}]
-                repair_conflict = bool(changed_manifests) and any(code in diagnostic for code in ("ERESOLVE", "ETARGET"))
-                result = {"passed": False, "infrastructure_error": not repair_conflict, "suite_failed": True,
-                          "build_failed": False, "files_passed": len(passed_files), "files_validated": len({p.get("file") for p in latest_attempts.values() if p.get("file")}),
-                          "failed_issue_ids": [p.get("patch_id") for p in changed_manifests] if repair_conflict else [], "tests_executed": False,
-                          "logs": "Node dependency preparation failed. A synchronized npm lockfile with supported registry packages is required.\n" +
-                                  (res.get("stdout", "") + "\n" + res.get("stderr", ""))[-6000:]}
-                return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence()}
-
-            project_built = False
-            if "scripts" in pkg and "build" in pkg["scripts"]:
-                res = run_sandboxed_subprocess(
-                    ["npm", "run", "build"],
-                    cwd=build_cwd,
-                    timeout=60
-                )
-                if res["status"] != "SUCCESS":
-                    build_passed = False
-                    logs_list.append(f"[{res['status']}] Build verification failed (npm run build in {build_cwd}):\n{res['stderr'][:500]}")
-                    all_passed = False
-                else:
-                    logs_list.append(f"[PASSED] Build verification passed (npm run build in {build_cwd})")
-                    project_built = True
-            if "lint" in pkg.get("scripts", {}) and build_passed:
-                lint = run_sandboxed_subprocess(["npm", "run", "lint"], cwd=build_cwd, timeout=60)
-                logs_list.append(f"[{lint['status']}] Lint verification (npm run lint in {build_cwd}):\n" +
-                                 (lint.get("stdout", "") + "\n" + lint.get("stderr", ""))[-6000:])
-                if lint["status"] != "SUCCESS":
-                    build_passed = False
-                    all_passed = False
-            if project_built and build_passed:
-                covered_projects.add(("node", os.path.abspath(build_cwd)))
-        except Exception as e:
-            logs_list.append(f"[ERROR] package.json build error in {build_cwd}: {e}")
-            build_passed = False
-            all_passed = False
-
-    # A dependency-only pyproject describes an app, not necessarily a package.
-    python_package = safe_path_exists(repo_local_path, "setup.py")
-    if safe_path_exists(repo_local_path, "pyproject.toml"):
-        try:
-            try:
-                import tomllib
-            except ImportError:
-                import tomli as tomllib
-            project_config = tomllib.loads(safe_read_text(repo_local_path, "pyproject.toml"))
-            python_package = python_package or "build-system" in project_config
-        except Exception as error:
-            logs_list.append(f"[ERROR] Invalid pyproject.toml: {error}")
-            build_passed = False
-            all_passed = False
-    if python_package:
-        res = run_sandboxed_subprocess(
-            ["python", "-m", "build"],
-            cwd=repo_local_path,
-            timeout=60
-        )
-        if res["status"] != "SUCCESS":
-            build_passed = False
-            logs_list.append(f"[{res['status']}] Build verification failed (python -m build):\n{res['stderr'][:500]}")
-            all_passed = False
-        else:
-            logs_list.append("[PASSED] Build verification passed (python -m build)")
-
-    if os.path.exists(os.path.join(repo_local_path, "pom.xml")):
-        res = run_sandboxed_subprocess(
-            ["mvn", "package", "-DskipTests"],
-            cwd=repo_local_path,
-            timeout=60
-        )
-        if res["status"] != "SUCCESS":
-            build_passed = False
-            logs_list.append(f"[{res['status']}] Build verification failed (mvn package):\n{res['stdout'][-500:]}")
-            all_passed = False
-        else:
-            logs_list.append("[PASSED] Build verification passed (mvn package)")
-            covered_projects.add(("java", os.path.abspath(repo_local_path)))
-
-    if os.path.exists(os.path.join(repo_local_path, "build.gradle")) or os.path.exists(os.path.join(repo_local_path, "build.gradle.kts")):
-        gradle_cmd = ["./gradlew", "assemble"] if os.path.exists(os.path.join(repo_local_path, "gradlew")) else ["gradle", "assemble"]
-        res = run_sandboxed_subprocess(
-            gradle_cmd,
-            cwd=repo_local_path,
-            timeout=60
-        )
-        if res["status"] != "SUCCESS":
-            build_passed = False
-            logs_list.append(f"[{res['status']}] Build verification failed ({' '.join(gradle_cmd)}):\n{res['stdout'][-500:]}")
-            all_passed = False
-        else:
-            logs_list.append(f"[PASSED] Build verification passed ({' '.join(gradle_cmd)})")
-            covered_projects.add(("java", os.path.abspath(repo_local_path)))
-
-    if os.path.exists(os.path.join(repo_local_path, "go.mod")):
-        res = run_sandboxed_subprocess(
-            ["go", "build", "./..."],
-            cwd=repo_local_path,
-            timeout=120
-        )
-        if res["status"] != "SUCCESS":
-            build_passed = False
-            logs_list.append(f"[{res['status']}] Build verification failed (go build):\n{res['stderr'][:500]}")
-            all_passed = False
-        else:
-            logs_list.append("[PASSED] Build verification passed (go build)")
-
-    if os.path.exists(os.path.join(repo_local_path, "Cargo.toml")):
-        res = run_sandboxed_subprocess(
-            ["cargo", "build"],
-            cwd=repo_local_path,
-            timeout=120
-        )
-        if res["status"] != "SUCCESS":
-            build_passed = False
-            logs_list.append(f"[{res['status']}] Build verification failed (cargo build):\n{res['stderr'][:500]}")
-            all_passed = False
-        else:
-            logs_list.append("[PASSED] Build verification passed (cargo build)")
-            covered_projects.add(("rust", os.path.abspath(repo_local_path)))
-
-    for file, deferred in deferred_files.items():
-        if deferred["project"] in covered_projects:
-            passed_files.add(file)
-            logs_list.append(f"[PASSED] {file} - validated by configured project build/lint")
-        else:
-            all_passed = False
-            failed_issue_ids.extend(deferred["ids"])
-            logs_list.append(f"[UNAVAILABLE] {file} - no successful configured project build covered this file")
-
+def _run_project_test_suites(state, repo_local_path, pkg_paths, build_passed, all_passed):
     test_logs = ""
     suite_failed = False
     test_suites = []
@@ -501,98 +602,7 @@ async def agent_validator(state: PipelineState):
                 test_logs += "\n" + diagnostic + "\n"
                 suite_failed = True
                 all_passed = False
-
-    investigated_issues = state.get("investigated_issues", [])
-    from tools.test_evidence import collection_import_patch_ids, failed_patch_ids, suite_failure_targets, bounded_diagnostics
-    issue_failure_context = {}
-    for label, failure in suite_failure_logs:
-        ids = failed_patch_ids(repo_local_path, failure, latest_attempts.values(), investigated_issues, suite=label)
-        if label == 'Python':
-            ids = list(dict.fromkeys(ids + collection_import_patch_ids(repo_local_path, failure, patches)))
-        failed_issue_ids.extend(ids)
-        targets = suite_failure_targets(repo_local_path, failure, suite=label)
-        for issue_id in ids:
-            issue = next((item for item in investigated_issues if str(item.get("id")) == str(issue_id)), {})
-            finding = issue.get("original_finding", {})
-            symbol = (finding.get("test_evidence") or {}).get("symbol") or finding.get("symbol")
-            file = next((patch.get("file") for patch in latest_attempts.values() if patch.get("patch_id") == issue_id), None)
-            relevant = [target for target in targets if target["file"] == file and (not symbol or target["symbol"] == symbol)]
-            if relevant:
-                issue_failure_context.setdefault(issue_id, []).append(f"[{label}] " + json.dumps(relevant)[:8000])
-    # Syntax/build and test evidence can overlap. Do not attribute an unrelated
-    # suite failure to whichever file happened to be the last patch.
-    # Rejected proposals are not workspace failures, but are still incomplete repairs.
-    workspace_validated = all_passed and build_passed and not suite_failed and bool(passed_files)
-    failed_issue_ids = list(dict.fromkeys(i for i in failed_issue_ids + rejected_issue_ids if i is not None))
-    all_passed = all_passed and not rejected_repairs
-    retry_count = state.get("retry_count", 0)
-    unresolvable = False
-    unresolvable_fixes = list(state.get("unresolvable_fixes", []))
-    touched_symbols = dict(state.get("touched_symbols", {}))
-    if not all_passed or not build_passed or suite_failed:
-        failed_test_logs = "\n".join(f"[{suite['name']}]\n{suite['logs']}" for suite in test_suites
-                                     if suite["status"] not in {"SUCCESS", "NO_TESTS"})
-        failure_summary = "\n".join(logs_list) + "\nFailed test results:\n" + failed_test_logs
-        for issue_id in failed_issue_ids:
-            key = issue_id if issue_id in touched_symbols else str(issue_id)
-            if key in touched_symbols:
-                details = "\n".join(issue_failure_context.get(issue_id, []))
-                original_reason = touched_symbols[key].get("last_failure_reason") or ""
-                if issue_id in rejected_issue_ids and original_reason:
-                    continue
-                touched_symbols[key] = {**touched_symbols[key], "last_failure_reason":
-                                        details + "\n" + bounded_diagnostics(failure_summary, 4000) if details else bounded_diagnostics(failure_summary, 12000)}
-        retry_count += 1
-        unresolvable = retry_count >= 3
-        if unresolvable:
-            unresolvable_fixes = list(dict.fromkeys(unresolvable_fixes + failed_issue_ids))
-
-    new_validation_results = list(validation_results)
-    files_validated = len({p.get("file") for p in validation_attempts})
-    files_passed = len(passed_files)
-
-    last_patch_id = patches[-1].get("patch_id", 0) if patches else 0
-
-    issue = next((i for i in investigated_issues if i.get("id") == last_patch_id), {})
-    issue_desc = issue.get("description", str(issue))
-
-    new_validation_results.append(
-        {
-            "patch_id": last_patch_id,
-            "passed": all_passed,
-            "workspace_validated": workspace_validated,
-            "rejected_issue_ids": [i for i in rejected_issue_ids if i is not None],
-            "unresolvable": unresolvable,
-            "logs": "\n".join(logs_list) + "\n\nTest Results:\n" + test_logs,
-            "files_validated": files_validated,
-            "files_passed": files_passed,
-            "failed_issue_ids": failed_issue_ids,
-            "build_failed": not build_passed,
-            "suite_failed": suite_failed,
-            "tests_executed": any(suite["status"] == "SUCCESS" for suite in test_suites) and not suite_failed,
-            "test_suites": test_suites,
-            "retryable_failures": bool(failed_issue_ids),
-            "issue_description": issue_desc,
-        }
-    )
-
-    security_clean = workspace_validated and state.get("security_verified", False)
-    confidence = calculate_pipeline_confidence(
-        state,
-        tests_passed=files_passed,
-        tests_total=files_validated,
-        security_clean=security_clean,
-        chroma_score=0.0,
-    )
-
-    return {
-        "validation_results": new_validation_results,
-        "confidence_score": confidence,
-        "unresolvable_fixes": unresolvable_fixes,
-        "retry_count": retry_count,
-        "touched_symbols": touched_symbols,
-        **(invalidated_security_evidence() if not workspace_validated else {}),
-    }
+    return test_logs, suite_failed, test_suites, suite_failure_logs, all_passed
 
 
 def node_build_project(repo, target_file):
