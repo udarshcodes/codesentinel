@@ -3,7 +3,7 @@ import shutil
 import subprocess
 import unittest
 
-from tools.contract_repairs import (native_echo_patch, js_contract_patch, introduces_destructive_dom_clear,
+from tools.contract_repairs import (native_echo_patch, js_contract_patch, python_percentage_adjustment_patch, introduces_destructive_dom_clear,
                                     introduces_scanner_suppression)
 from tools.finding_verification import scan_cleared_issues
 from tools.pipeline_outcome import invalidated_security_evidence
@@ -36,6 +36,34 @@ class ContractRepairs(unittest.TestCase):
         self.assertIsNone(native_echo_patch(snippet.replace("echo ", "date "), finding))
         self.assertIsNone(native_echo_patch(snippet.replace("label(value)", "label(value, subprocess)"), finding))
         self.assertIsNone(native_echo_patch(snippet.replace("text=True", "text=False"), finding))
+
+    def test_percentage_adjustment_preserves_rounding_and_numeric_protocol(self):
+        from decimal import Decimal
+        from fractions import Fraction
+        src = 'def net(amount, percentage):\n    return round(amount - percentage, 2)\n'
+        evidence = {"suite": "Python", "file": "prices.py", "symbol": "net", "tests": [
+            {"source": "def test_percentage(self):\n    self.assertEqual(net(250, 10), 225)"}]}
+        finding = {"file": "prices.py", "symbol": "net", "tool": "pytest_baseline", "test_evidence": evidence}
+        repaired = apply(src, python_percentage_adjustment_patch(src, finding))
+        namespace = {}
+        exec(compile(repaired, "prices.py", "exec"), namespace)
+        net = namespace["net"]
+        self.assertEqual(net(250, 10), 225)
+        self.assertEqual(net(100, -10), 110)
+        self.assertEqual(net(100, 125), -25)
+        self.assertEqual(net(Decimal("250.10"), Decimal("10")), Decimal("225.09"))
+        self.assertEqual(net(Fraction(250), Fraction(10)), Fraction(225))
+        self.assertIn("round(amount - (amount * percentage / 100), 2)", repaired)
+        self.assertIsNone(python_percentage_adjustment_patch(src, {**finding, "tool": "llm"}))
+        self.assertIsNone(python_percentage_adjustment_patch(src, {**finding, "file": "other.py"}))
+        self.assertIsNone(python_percentage_adjustment_patch(src.replace("percentage", "delta"), finding))
+        self.assertIsNone(python_percentage_adjustment_patch(src.replace("amount - percentage", "amount * percentage"), finding))
+        for test in ("def test_wrong(self):\n    self.assertEqual(net(250, 10), 240)",
+                     "def test_not_distinguishing(self):\n    self.assertEqual(net(100, 10), 90)",
+                     "def test_ambiguous(self):\n    self.assertEqual(net(250, 10), 111)"):
+            self.assertIsNone(python_percentage_adjustment_patch(src, {**finding, "test_evidence": {**evidence, "tests": [{"source": test}]}}))
+        conflicting = {**evidence, "tests": [*evidence["tests"], {"source": "def test_wrong():\n    assert net(250, 10) == 240"}]}
+        self.assertIsNone(python_percentage_adjustment_patch(src, {**finding, "test_evidence": conflicting}))
 
     def test_text_rendering_and_precision_repairs(self):
         for src, symbol, test_src, expected in [

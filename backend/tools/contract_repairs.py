@@ -494,6 +494,92 @@ def python_missing_method_call_patch(source, finding):
     return None
 
 
+
+def python_percentage_adjustment_patch(source, finding):
+    """Correct a direct rounded percentage adjustment without adding policy.
+
+    Require an explicit percentage parameter, a simple two-argument function,
+    and a mapped failing literal assertion that distinguishes the correction
+    from the original. Preserve the existing round call and numeric protocol.
+    """
+    evidence = finding.get("test_evidence") or {}
+    symbol = evidence.get("symbol")
+    if (finding.get("tool") != "pytest_baseline" or evidence.get("suite") != "Python"
+            or not symbol or finding.get("symbol") != symbol
+            or not finding.get("file") or finding["file"] != evidence.get("file")):
+        return None
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    functions = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == symbol]
+    if len(functions) != 1 or not isinstance(functions[0], ast.FunctionDef):
+        return None
+    fn = functions[0]
+    args = fn.args
+    params = args.posonlyargs + args.args
+    if (fn.decorator_list or len(params) != 2 or args.defaults or args.kwonlyargs
+            or args.vararg or args.kwarg):
+        return None
+    base, rate = (a.arg for a in params)
+    if rate.lower() not in {"percent", "percentage"}:
+        return None
+    body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    call = body[0].value
+    if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+            or call.func.id != "round" or len(call.args) != 2 or call.keywords):
+        return None
+    expr, digits = call.args
+    if (not isinstance(expr, ast.BinOp) or not isinstance(expr.op, (ast.Sub, ast.Add))
+            or not isinstance(expr.left, ast.Name) or expr.left.id != base
+            or not isinstance(expr.right, ast.Name) or expr.right.id != rate
+            or not isinstance(digits, ast.Constant) or type(digits.value) is not int
+            or not 0 <= digits.value <= 12):
+        return None
+
+    subtract = isinstance(expr.op, ast.Sub)
+    operator = "-" if subtract else "+"
+    distinguished = False
+    for test in evidence.get("tests", []):
+        try:
+            module = ast.parse(test.get("source") or "")
+        except (TypeError, SyntaxError):
+            return None
+        statements = [st for node in module.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                      for st in node.body]
+        recognized = False
+        for st in statements:
+            if isinstance(st, ast.Assert) and isinstance(st.test, ast.Compare) and len(st.test.ops) == 1 and isinstance(st.test.ops[0], ast.Eq):
+                actual, expected = st.test.left, st.test.comparators[0]
+            elif (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)
+                  and isinstance(st.value.func, ast.Attribute) and st.value.func.attr == "assertEqual"
+                  and len(st.value.args) == 2 and not st.value.keywords):
+                actual, expected = st.value.args
+            else:
+                continue
+            if (not isinstance(actual, ast.Call) or not isinstance(actual.func, ast.Name)
+                    or actual.func.id != symbol or len(actual.args) != 2 or actual.keywords):
+                continue
+            try:
+                amount, percentage, wanted = (ast.literal_eval(n) for n in [*actual.args, expected])
+            except (ValueError, TypeError, SyntaxError):
+                return None
+            if any(type(v) not in (int, float) or not abs(v) <= 10**9 for v in (amount, percentage, wanted)):
+                return None
+            change = amount * percentage / 100
+            if round(amount - change if subtract else amount + change, digits.value) != wanted:
+                return None
+            recognized = True
+            distinguished |= round(amount - percentage if subtract else amount + percentage, digits.value) != wanted
+        if not recognized:
+            return None
+    if not distinguished:
+        return None
+    old = ast.get_source_segment(source, expr)
+    return _patch(source, old, f"{base} {operator} ({base} * {rate} / 100)") if old else None
+
 def go_format_integer_patch(source, finding):
     """Correct a native vet-confirmed direct integer-to-string formatting mismatch."""
     if finding.get("tool") != "go_vet" or not str(finding.get("file", "")).endswith(".go"):
