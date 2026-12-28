@@ -135,7 +135,8 @@ async def agent_dependency_analyzer(state: PipelineState):
         import xml.etree.ElementTree as ET
 
         try:
-            tree = ET.parse(pom_path)
+            with open_safe(repo_local_path, pom_path, "r", encoding="utf-8") as manifest:
+                tree = ET.parse(manifest)
             root = tree.getroot()
             ns = ""
             if "}" in root.tag:
@@ -156,6 +157,7 @@ async def agent_dependency_analyzer(state: PipelineState):
                                     "name": f"{grp.text}:{art.text}",
                                     "version": version_text,
                                     "ecosystem": "Maven",
+                                    "file": os.path.relpath(pom_path, repo_local_path).replace("\\", "/"),
                                 }
                             )
         except Exception as e:
@@ -176,6 +178,7 @@ async def agent_dependency_analyzer(state: PipelineState):
                             "name": f"{grp}:{art}",
                             "version": ver,
                             "ecosystem": "Maven",
+                            "file": os.path.relpath(gpath, repo_local_path).replace("\\", "/"),
                         }
                     )
         except Exception as e:
@@ -203,6 +206,7 @@ async def agent_dependency_analyzer(state: PipelineState):
                                     "name": parts[0],
                                     "version": parts[1].lstrip("v"),
                                     "ecosystem": "Go",
+                                    "file": os.path.relpath(gomod_path, repo_local_path).replace("\\", "/"),
                                 }
                             )
                     elif in_require_block and line and not line.startswith("//"):
@@ -214,6 +218,7 @@ async def agent_dependency_analyzer(state: PipelineState):
                                     "name": parts[0],
                                     "version": parts[1].lstrip("v"),
                                     "ecosystem": "Go",
+                                    "file": os.path.relpath(gomod_path, repo_local_path).replace("\\", "/"),
                                 }
                             )
         except Exception as e:
@@ -250,7 +255,8 @@ async def agent_dependency_analyzer(state: PipelineState):
                             ver = ver_raw.lstrip("^~>=")
                         if pkg:
                             dependencies.append(
-                                {"name": pkg, "version": ver, "ecosystem": "crates.io"}
+                                {"name": pkg, "version": ver, "ecosystem": "crates.io",
+                                 "file": os.path.relpath(cargo_path, repo_local_path).replace("\\", "/")}
                             )
         except Exception as e:
             print(f"[DependencyAnalyzer] Failed to parse Cargo.toml: {e}")
