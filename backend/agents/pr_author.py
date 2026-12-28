@@ -96,7 +96,11 @@ async def agent_pr_author(state: PipelineState):
                     raise ValueError("Security Violation: Base commit mismatch before patch application")
 
             # 2. Prepare fork and branch on trusted workspace
-            github_data = prepare_repo_for_push(repo_url, trusted_workspace, GITHUB_TOKEN)
+            try:
+                github_data = prepare_repo_for_push(repo_url, trusted_workspace, GITHUB_TOKEN)
+            except Exception:
+                shutil.rmtree(trusted_workspace, ignore_errors=True)
+                raise
 
             # 3. Add modified files
             files_to_commit = []
@@ -217,6 +221,7 @@ async def agent_pr_author(state: PipelineState):
 
             # 4. Open PR
             desc += describe_post_repair_reviews(state)
+            desc += f"\n\nAnalyzed base: `{github_data['base_branch']}` at `{github_data['base_sha']}`."
 
             pr_url = open_pull_request(
                 repo_name=github_data["repo_name"],
@@ -227,6 +232,8 @@ async def agent_pr_author(state: PipelineState):
                 is_owner=github_data["is_owner"],
                 user_login=github_data["user_login"],
                 is_draft=needs_review, # Force draft if needs review
+                base_branch=github_data["base_branch"],
+                base_sha=github_data["base_sha"],
             )
         except Exception as e:
             import traceback
