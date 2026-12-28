@@ -10,6 +10,11 @@ from tools.verification_report import describe_post_repair_reviews, describe_rej
 
 
 async def agent_pr_author(state: PipelineState):
+    result = await _publish(state)
+    return {"pr_retry_requested": False, "pr_retry_safe": False, **result}
+
+
+async def _publish(state: PipelineState):
     GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
     repo_url = state.get("repo_url", "")
     security_verified = state.get("security_verified", False)
@@ -68,6 +73,8 @@ async def agent_pr_author(state: PipelineState):
     pr_url = ""
     pr_error = ""
     material_files = None
+    # Only a failed preflight can be retried without an ambiguous remote side effect.
+    preflight_failed = False
 
     if GITHUB_TOKEN and "github.com" in repo_url:
         try:
@@ -82,7 +89,11 @@ async def agent_pr_author(state: PipelineState):
             import shutil
 
             # Preflight check
-            check_token_permissions(repo_url, GITHUB_TOKEN)
+            try:
+                check_token_permissions(repo_url, GITHUB_TOKEN)
+            except Exception:
+                preflight_failed = True
+                raise
 
             repo_local_path = state.get("repo_local_path", "")
             if not repo_local_path or not os.path.exists(repo_local_path):
@@ -259,6 +270,7 @@ async def agent_pr_author(state: PipelineState):
             print(f"GitHub API Error: {e}")
     else:
         if not GITHUB_TOKEN:
+            preflight_failed = True
             pr_error = "GITHUB_TOKEN not set in .env"
         else:
             pr_error = "Not a GitHub URL"
@@ -266,7 +278,11 @@ async def agent_pr_author(state: PipelineState):
     # Dynamic confidence score based on pipeline results
     confidence_score = _calculate_confidence(state, security_verified)
 
-    result = {"pr_url": pr_url, "confidence_score": confidence_score, "pr_error": pr_error}
+    import re
+    safe_retry = bool(preflight_failed and pr_error and not pr_url
+                      and re.fullmatch(r"[a-fA-F0-9]{40}", state.get("commit_sha") or ""))
+    result = {"pr_url": pr_url, "confidence_score": confidence_score, "pr_error": pr_error,
+              "pr_retry_safe": safe_retry}
     if material_files is not None:
         result["material_files"] = material_files
     if pr_error:
