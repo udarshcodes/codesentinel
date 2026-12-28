@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
 
-from tools.uv_lock_repair import lock_manifest, validate_lock, synchronize_uv_lock
+from tools.uv_lock_repair import lock_manifest, validate_lock, synchronize_uv_lock, verify_uv_lock
 
 
 MANIFEST = '[project]\nname="example"\nversion="0.1.0"\nrequires-python=">=3.12"\ndependencies=["idna==3.19"]\n'
@@ -58,3 +58,6 @@ def test_real_uv_resolver_works_in_the_isolated_production_image(tmp_path, pytho
     result = synchronize_uv_lock(str(tmp_path), 'pyproject.toml')
     assert result['applied']
     assert any(package['name'] == 'idna' for package in validate_lock((tmp_path / 'uv.lock').read_text())['package'])
+    checked = verify_uv_lock(str(tmp_path), 'pyproject.toml')
+    assert checked['status'] == 'ready', checked
+    assert checked['exit_code'] == 0 and checked['lock_consistent']
