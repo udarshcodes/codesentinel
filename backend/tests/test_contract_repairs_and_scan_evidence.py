@@ -25,10 +25,16 @@ class ContractRepairs(unittest.TestCase):
             exec(compile(repaired, "module.py", "exec"), local)
             from unittest.mock import patch
             with patch("subprocess.run", side_effect=AssertionError("must not start a subprocess")):
-                value = "a & b"
-                result = local["label"](value)
-                self.assertIsInstance(result, subprocess.CompletedProcess)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, value + "\n", ""))
+                # Literal-label contract, intentionally not shell expansion,
+                # echo option interpretation, or shell word splitting.
+                for value in ("ordinary", "", "a & b", "-n", "  spaced  ", "a\nb", "café", "$HOME", "*", "'quoted'"):
+                    with self.subTest(value=value, candidate=candidate):
+                        result = local["label"](value)
+                        self.assertIsInstance(result, subprocess.CompletedProcess)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, value + "\n", ""))
+                        expected_args = "echo " + value if "shell=True" in candidate else ["echo", value]
+                        self.assertEqual(result.args, expected_args)
+                        self.assertIsNone(result.check_returncode())
 
     def test_native_echo_abstains_for_other_commands_and_shadowing(self):
         snippet = 'import subprocess\ndef label(value):\n    return subprocess.run("echo " + value, shell=True, capture_output=True, text=True)\n'
