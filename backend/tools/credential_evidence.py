@@ -63,6 +63,20 @@ def literal_credential_file_path(source, line):
     except (SyntaxError, ValueError):
         return False
     # Refuse ambiguous standard-library bindings.
+    pathlib_path = any(isinstance(item, ast.ImportFrom) and item.module == "pathlib"
+                       and not item.level and any(alias.name == "Path" and not alias.asname
+                                                  for alias in item.names)
+                       for item in tree.body)
+    path_rebound = any(
+        isinstance(node, ast.Name) and node.id == "Path" and not isinstance(node.ctx, ast.Load)
+        or isinstance(node, ast.arg) and node.arg == "Path"
+        or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "Path"
+        or isinstance(node, ast.alias) and (node.asname or node.name) in {"Path", "*"}
+           and not (node.name == "Path" and not node.asname and any(
+               isinstance(item, ast.ImportFrom) and item.module == "pathlib" and node in item.names
+               for item in tree.body))
+        for node in ast.walk(tree)
+    )
     for node in ast.walk(tree):
         if (isinstance(node, ast.Name) and node.id in {"open", "os"} and not isinstance(node.ctx, ast.Load)
                 or isinstance(node, ast.arg) and node.arg in {"open", "os"}
@@ -102,6 +116,14 @@ def literal_credential_file_path(source, line):
                       and isinstance(call.func.value.value, ast.Name) and call.func.value.value.id == "os"
                       and len(call.args) == 1 and not call.keywords):
                     allowed.add(call.args[0])
+                elif pathlib_path and not path_rebound and isinstance(call.func, ast.Name) and call.func.id == "Path" and len(call.args) == 1 and not call.keywords:
+                    # Only a direct Path(value).is_file()/exists() check; never
+                    # infer that arbitrary Path usage is an authentication-safe value.
+                    if any(isinstance(check, ast.Call) and not check.args and not check.keywords
+                           and isinstance(check.func, ast.Attribute) and check.func.value is call
+                           and check.func.attr in {"is_file", "exists"} for check in nodes):
+                        allowed.add(call.args[0])
+                        opened = True
             if opened and uses and set(uses) == allowed:
                 return True
     return False
