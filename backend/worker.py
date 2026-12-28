@@ -188,6 +188,20 @@ async def heartbeat_loop(cancel_event: asyncio.Event, main_task: asyncio.Task):
                 main_task.cancel()
                 break
 
+async def consume_publication_retry(state):
+    if state.get("pr_retry_requested") is not True:
+        return
+    # Consume the retry checkpoint durably before entering publication.
+    # After a crash a new worker must not repeat an ambiguous push.
+    consumed = {**state, "pr_retry_requested": False, "pr_retry_safe": False,
+                "status": "RUNNING"}
+    res = await authenticated_post(f"/api/v1/job/{TASK_ID}/state",
+                                   {"status": "RUNNING", "pipeline_state": consumed})
+    if res.status_code != 200:
+        print("Publication retry checkpoint could not be consumed; stopping.")
+        sys.exit(153 if res.status_code == 409 else 1)
+
+
 async def run_worker():
     validate_env()
 
@@ -437,6 +451,7 @@ async def run_worker():
         import copy
         usage_baseline = copy.deepcopy(state.get("llm_telemetry", {}))
         cache_baseline = copy.deepcopy(state.get("worker_cache_metrics", {}))
+        await consume_publication_retry(state)
         astream_iter = langgraph_app.astream(state)
 
         fatal_error = False
