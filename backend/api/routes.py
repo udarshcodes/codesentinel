@@ -264,7 +264,10 @@ async def trigger_github_worker(
         if worker_attempt_id:
             await asyncio.to_thread(JobManager.record_dispatch_failure, task_id,
                                     "Worker dispatch failed: " + type(e).__name__, worker_attempt_id)
-        raise e
+            # This is an accepted background job with a durable retry state.
+            # Do not abort the ASGI response or skip later queued background jobs.
+            return
+        raise
 
 
 class PipelineRecoveryState(BaseModel):
