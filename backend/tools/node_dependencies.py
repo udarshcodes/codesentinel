@@ -42,16 +42,24 @@ def locked_manifests(repo, require_sync=True):
 
 
 def prepare_node_dependencies(repo):
+    temporary = None
     try:
         manifest, lock = locked_manifests(repo)
         image = os.getenv("SANDBOX_IMAGE", "ghcr.io/udarshcodes/codesentinel-sandbox:latest")
         if os.getenv("ENVIRONMENT") == "production" and "@sha256:" not in image:
             raise ValueError("Node preparation requires an immutable production image.")
-        key = (os.path.realpath(repo), image, hashlib.sha256((manifest + lock).encode()).hexdigest())
+        evidence = {
+            "command": "npm ci --ignore-scripts",
+            "manifest_sha256": hashlib.sha256(manifest.encode()).hexdigest(),
+            "lock_sha256": hashlib.sha256(lock.encode()).hexdigest(),
+            "lock_consistent": True,
+            "exit_code": 0,
+        }
+        key = (os.path.realpath(repo), image, evidence["manifest_sha256"], evidence["lock_sha256"])
         if key in _prepared:
             from tools.sandbox_runner import register_node_dependencies
             register_node_dependencies(repo, str(Path(_prepared[key].name) / "node_modules"))
-            return {"status": "ready"}
+            return {"status": "ready", "evidence": {**evidence, "cached": True}}
         temporary = tempfile.TemporaryDirectory(prefix="codesentinel_node_")
         workspace = Path(temporary.name)
         (workspace / "package.json").write_text(manifest, encoding="utf-8")
@@ -74,6 +82,9 @@ def prepare_node_dependencies(repo):
             logs = sorted((workspace / ".npm-cache/_logs").glob("*.log"))
             diagnostic = logs[-1].read_text(encoding="utf-8", errors="replace")[-4000:] if logs else ""
             raise RuntimeError("Locked npm preparation failed: " + result.stdout[-1000:] + result.stderr[-1000:] + diagnostic)
+        # A successful install must not silently change the checked inputs.
+        if locked_manifests(str(workspace)) != (manifest, lock):
+            raise RuntimeError("npm ci unexpectedly changed dependency inputs.")
         modules = workspace / "node_modules"
         modules.mkdir(exist_ok=True)
         for cache in (".vite-temp", ".vite"):
@@ -93,6 +104,8 @@ def prepare_node_dependencies(repo):
         from tools.sandbox_runner import register_node_dependencies
         register_node_dependencies(repo, str(modules))
         _prepared[key] = temporary
-        return {"status": "ready"}
+        return {"status": "ready", "evidence": {**evidence, "cached": False}}
     except Exception as error:
+        if temporary is not None:
+            temporary.cleanup()
         return {"status": "failed", "error": f"{type(error).__name__}: {error}"}
