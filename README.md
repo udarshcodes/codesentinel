@@ -80,6 +80,23 @@ The API manages durable jobs and dispatches ephemeral GitHub Actions workers; wo
 - **Pure Python Patch Engine:** Parses the complete Search/Replace protocol before applying any block; malformed or trailing content rejects the proposal atomically. Path checks and structured validation reject unsafe or ambiguous changes, and final plain JavaScript files receive actual Node syntax checks.
 - **LLM & Context:** Groq routing across GPT-OSS-20B, GPT-OSS-120B and Qwen 3.6 27B, shared database-backed key budgets, AST import graph, context pruning, prompt/response caching and verified-fix retrieval.
 
+### Observed Infrastructure Cost
+
+The separation of the lightweight API from ephemeral GitHub Actions workers keeps repository execution off the always-available control plane. The following production cost snapshot uses actual Azure Cost Management expenditure and recorded repository analysis jobs, rather than a synthetic pricing estimate.
+
+> **₹34.26 ($0.363) per recorded scan on average** across 116 analysis jobs from October to December 2026, based on the billing and job records available on 28 December 2026.
+
+| Billing period | Recorded scan jobs | Net Azure expenditure | Average Azure cost per job |
+|----------------|------------------:|----------------------:|---------------------------:|
+| October 2026 | 42 | ₹1,068.35 ($11.13) | ₹25.44 |
+| November 2026 | 24 | ₹1,176.06 ($12.35) | ₹49.00 |
+| December 2026 (to 28 Dec) | 50 | ₹1,730.21 ($18.62) | ₹34.60 |
+| **Total** | **116** | **₹3,974.62 ($42.10)** | **₹34.26** |
+
+**Methodology:** Net Azure expenditure divided by the number of distinct recorded repository analysis jobs in the corresponding month. The December average across the 45 jobs marked `COMPLETED` or `NEEDS_REVIEW` was ₹38.45 per job; those statuses do not necessarily imply that every finding was repaired or verified.
+
+**Scope and limitations:** This is an allocated infrastructure average, including idle hosting and unsuccessful or unfinished jobs, not a measured marginal cost or a per-scan pricing guarantee. It assumes the exported Azure expenditure is attributable to CodeSentinel. Separately billed Groq, Neon and GitHub Actions usage is excluded. July expenditure is excluded because matching scan records were unavailable. December is a partial-month snapshot; future costs depend on workload, platform usage and pricing.
+
 ---
 
 ## Data Flow
