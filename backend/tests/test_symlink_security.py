@@ -178,7 +178,9 @@ async def test_pr_symlink_exploit(test_env):
             
     class MockRepo:
         owner = MockUser()
-        def get_branch(self, *args): pass
+        def get_branch(self, *args):
+            from types import SimpleNamespace
+            return SimpleNamespace(commit=SimpleNamespace(sha="a" * 40))
         def create_pull(self, *args, **kwargs):
             class MockPR:
                 html_url = "https://github.com/test/test/pull/1"
@@ -213,7 +215,9 @@ async def test_pr_symlink_exploit(test_env):
             "push_repo_url": dummy_remote,
             "repo_name": "test/test",
             "is_owner": True,
-            "user_login": "testuser"
+            "user_login": "testuser",
+            "base_branch": "main",
+            "base_sha": "a" * 40,
         }
         
     tools.github_client.create_trusted_pr_workspace = mock_create_workspace
