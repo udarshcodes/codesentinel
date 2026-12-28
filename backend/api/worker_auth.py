@@ -1,6 +1,7 @@
 import os
 import hmac
 import hashlib
+import math
 from datetime import datetime, timezone
 from fastapi import Request, HTTPException
 
@@ -31,6 +32,8 @@ async def verify_worker_signature(request: Request, task_id: str) -> bytes:
 
     try:
         event_time = float(timestamp)
+        if not math.isfinite(event_time):
+            raise ValueError("Non-finite timestamp")
         now = datetime.now(timezone.utc).timestamp()
         if abs(now - event_time) > 300:
             raise HTTPException(status_code=403, detail="Expired timestamp (replay protection)")
@@ -73,7 +76,7 @@ async def validate_worker_attempt(request: Request, task_id: str) -> dict:
         raise HTTPException(status_code=409, detail="Stale worker attempt")
         
     commit_sha = request.headers.get("X-Commit-Sha")
-    if commit_sha and job.get("commit_sha") and commit_sha != job.get("commit_sha"):
+    if job.get("commit_sha") and commit_sha != job.get("commit_sha"):
         raise HTTPException(status_code=409, detail="Worker commit_sha mismatch")
 
     repo_url = request.headers.get("X-Repo-Url")

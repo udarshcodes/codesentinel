@@ -75,7 +75,7 @@ async def resume_waiting_jobs_loop():
         try:
             ready_jobs = JobManager.get_waiting_jobs_ready()
             for job in ready_jobs:
-                if job.get("status") in ("RUNNING", "DISPATCHING"):
+                if job.get("status") in ("RUNNING", "DISPATCHING", "STARTING"):
                     worker_attempt_id = JobManager.recover_stale_worker_claim(job["task_id"])
                 else:
                     worker_attempt_id = JobManager.claim_waiting_job(job["task_id"])

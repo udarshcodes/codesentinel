@@ -194,35 +194,46 @@ async def trigger_github_worker(
     fallback = "https://codesentinel-api.kindhill-aee3896c.southeastasia.azurecontainerapps.io" if os.getenv("ENVIRONMENT") == "production" else (dynamic_backend_url or "http://codesentinel-api")
     backend_url = env_backend or fallback
 
-    if not github_token:
-        print("Warning: No GITHUB_TOKEN set. Cannot trigger worker action.")
-        raise ValueError("No GITHUB_TOKEN configured on backend.")
-
     headers = {
         "Accept": "application/vnd.github.v3+json",
         "Authorization": f"token {github_token}",
     }
 
     try:
+        if not github_token:
+            raise ValueError("No GITHUB_TOKEN configured on backend.")
+        if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_url):
+            raise ValueError("Invalid GitHub repository URL.")
+        if any(part in (".", "..") for part in repo_url.split("/")[-2:]):
+            raise ValueError("Invalid GitHub repository path.")
         async with httpx.AsyncClient() as client:
-            if not commit_sha:
-                try:
-                    api_repo_url = repo_url.replace("https://github.com/", "https://api.github.com/repos/")
-                    res = await client.get(f"{api_repo_url}/commits/HEAD", headers=headers)
-                    if res.status_code == 200:
-                        commit_sha = res.json().get("sha")
-                        if commit_sha:
-                            from api.job_manager import JobManager
-                            from api.db import get_connection
-                            def _update_commit():
-                                conn = get_connection()
-                                cur = conn.cursor()
-                                cur.execute("UPDATE jobs SET commit_sha = ? WHERE task_id = ?", (commit_sha, task_id))
-                                conn.commit()
-                                conn.close()
-                            await asyncio.to_thread(_update_commit)
-                except Exception as e:
-                    print(f"Warning: Could not fetch HEAD commit for {repo_url}: {e}")
+            if not commit_sha or len(commit_sha) < 40:
+                requested_sha = commit_sha
+                api_repo_url = repo_url.removesuffix(".git").replace("https://github.com/", "https://api.github.com/repos/")
+                res = await client.get(f"{api_repo_url}/commits/{requested_sha or 'HEAD'}", headers=headers)
+                if res.status_code != 200:
+                    raise RuntimeError("Unable to resolve the requested repository revision.")
+                commit_sha = res.json().get("sha")
+                if (not isinstance(commit_sha, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", commit_sha)
+                        or (requested_sha and not commit_sha.lower().startswith(requested_sha.lower()))):
+                    raise RuntimeError("GitHub returned an invalid or mismatched revision.")
+                from api.db import get_connection
+                def _update_commit():
+                    conn = get_connection()
+                    try:
+                        cursor = conn.cursor()
+                        cursor.execute(
+                            "UPDATE jobs SET commit_sha = ? WHERE task_id = ? AND worker_attempt_id = ? "
+                            "AND status = 'DISPATCHING' AND repo_url = ? AND COALESCE(commit_sha, '') = ?",
+                            (commit_sha, task_id, worker_attempt_id, repo_url, requested_sha or ""))
+                        if cursor.rowcount != 1:
+                            raise RuntimeError("Dispatch lease or pinned revision changed.")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                await asyncio.to_thread(_update_commit)
+            if not re.fullmatch(r"[a-fA-F0-9]{40}", commit_sha):
+                raise RuntimeError("Dispatch requires a full Git commit SHA.")
 
             inputs = {"task_id": task_id, "repo_url": repo_url, "backend_url": backend_url}
             application_revision = os.getenv("APP_REVISION", "")
@@ -248,29 +259,15 @@ async def trigger_github_worker(
                 print(f"[WorkerDispatch] Successful dispatch. Task: {task_id}, Attempt: {worker_attempt_id}, Repo: {worker_repo}, Workflow: worker.yml, Status: {res.status_code}")
     except Exception as e:
         print(f"[WorkerDispatch] Exception during dispatch for Task {task_id}: {str(e)}")
-        # Fail the job so it doesn't get stuck in DISPATCHING silently
-        from api.job_manager import JobManager
-        from api.db import get_connection
-        from datetime import datetime, timezone
-        conn = get_connection()
-        cursor = conn.cursor()
-        now = datetime.now(timezone.utc).isoformat()
-        try:
-            conn.transaction()
-            success, seq = JobManager.transition_job_state(
-                cursor, task_id, "FAILED", 
-                extra_updates={"last_dispatch_error": str(e)}, 
-                timestamp=now, event_name="dispatch_failed"
-            )
-            conn.commit()
-            if success:
-                JobManager._broadcast_event(task_id, "dispatch_failed", {"error": str(e)}, "FAILED", seq, now)
-        except Exception as inner_e:
-            conn.rollback()
-            print(f"[WorkerDispatch] Failed to update job status to FAILED: {inner_e}")
-        finally:
-            conn.close()
-        raise e
+        # A delayed failure must never overwrite a newer lease or a worker
+        # that has already started. Queue bounded retry only for this claim.
+        if worker_attempt_id:
+            await asyncio.to_thread(JobManager.record_dispatch_failure, task_id,
+                                    "Worker dispatch failed: " + type(e).__name__, worker_attempt_id)
+            # This is an accepted background job with a durable retry state.
+            # Do not abort the ASGI response or skip later queued background jobs.
+            return
+        raise
 
 
 class PipelineRecoveryState(BaseModel):
@@ -730,7 +727,8 @@ async def worker_heartbeat(request: Request, task_id: str):
         now = datetime.now(timezone.utc).isoformat()
         
         cursor.execute(
-            "UPDATE jobs SET worker_heartbeat_at = ?, updated_at = ? WHERE task_id = ? AND worker_attempt_id = ?",
+            "UPDATE jobs SET worker_heartbeat_at = ?, updated_at = ? WHERE task_id = ? AND worker_attempt_id = ? "
+            "AND status IN ('DISPATCHING', 'STARTING', 'RUNNING', 'WAITING_FOR_APPROVAL', 'WAITING_FOR_LLM_CAPACITY')",
             (now, now, task_id, job.get("worker_attempt_id"))
         )
         if cursor.rowcount == 0:
@@ -747,6 +745,17 @@ async def worker_heartbeat(request: Request, task_id: str):
             conn.close()
 
     return {"status": "ok"}
+
+@router.post("/v1/job/{task_id}/begin-publication")
+async def begin_publication(request: Request, task_id: str):
+    from api.worker_auth import validate_worker_attempt
+    job = await validate_worker_attempt(request, task_id)
+    try:
+        publication_id = await asyncio.to_thread(JobManager.begin_publication, task_id, job["worker_attempt_id"])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"status": "reserved", "publication_id": publication_id}
+
 
 from pydantic import BaseModel
 
@@ -886,7 +895,8 @@ async def retry_pr_creation(request: Request, task_id: str, background_tasks: Ba
         if p_state.get("pr_url"):
             raise HTTPException(409, "A pull request already exists; retrying could duplicate it.")
         applied = [p for p in p_state.get("patches", []) if isinstance(p, dict) and p.get("applied")]
-        if (p_state.get("pr_retry_safe") is not True
+        if (p_state.get("pr_publication_started") is True
+                or p_state.get("pr_retry_safe") is not True
                 or p_state.get("last_completed_node") != "pr_author"
                 or not p_state.get("pr_error")
                 or approval_decision == "rejected"
@@ -900,7 +910,8 @@ async def retry_pr_creation(request: Request, task_id: str, background_tasks: Ba
         # Explicit, authorized reopening, not a general terminal transition.
         # Invalidate the previous worker lease and consume the one-shot permission.
         p_state.update(pr_error=None, pr_url=None, pr_state=None,
-                       pr_retry_safe=False, pr_retry_requested=True,
+                       pr_retry_safe=False, pr_retry_requested=True, pr_retry_in_progress=False,
+                       pr_publication_id=None,
                        status="WAITING_FOR_DISPATCH")
         JobManager.validate_state_consistency(cursor, task_id, "WAITING_FOR_DISPATCH", p_state)
         cursor.execute(
