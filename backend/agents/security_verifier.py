@@ -111,6 +111,13 @@ async def agent_security_verifier(state: PipelineState):
         # B603, etc.) must still pass the post-repair gate.
         if finding.get("tool") == "bandit" and finding.get("rule") == "B404" and str(finding.get("severity", "")).upper() == "LOW":
             continue
+        if finding.get("tool") == "bandit" and finding.get("rule") == "B311":
+            from tools.random_context import sampling_advisory
+            if any(issue.get("sampling_advisory") is True
+                   and issue.get("original_finding", {}).get("file") == finding.get("file")
+                   and issue.get("original_finding", {}).get("symbol") == finding.get("symbol")
+                   and finding.get("symbol") for issue in state.get("investigated_issues", [])) and sampling_advisory(repo_local_path, finding):
+                continue  # retain original advisory; current evidence independently rechecked
         if (finding.get("tool") == "symlink_checker" and finding.get("remediation_mode") == "manual_review"
                 and str(finding.get("severity", "")).upper() == "LOW"):
             continue  # lexical non-escaping symlink remains a displayed coverage advisory
