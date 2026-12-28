@@ -7,7 +7,7 @@ from tools.pipeline_outcome import invalidated_security_evidence
 from tools.sandbox_runner import run_sandboxed_subprocess
 from tools.safe_repo import safe_path_exists, safe_read_text
 from tools.test_suite_status import classify_test_suite_status
-from tools.test_evidence import node_manifest_paths
+from tools.test_evidence import node_manifest_paths, typescript_build_label
 
 # Command registry to prevent arbitrary command injection.
 # We map the base command to the exact allowed executable and arguments.
@@ -270,6 +270,7 @@ async def agent_validator(state: PipelineState):
 
     # Build verification stage
     build_passed = True
+    compiler_suites = []
     pkg_paths = [os.path.join(repo_local_path, path) for path in node_manifest_paths(repo_local_path)]
 
     for pkg_path in pkg_paths:
@@ -297,27 +298,38 @@ async def agent_validator(state: PipelineState):
                 return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence()}
 
             project_built = False
+            project_checks_passed = True
             if "scripts" in pkg and "build" in pkg["scripts"]:
                 res = run_sandboxed_subprocess(
                     ["npm", "run", "build"],
                     cwd=build_cwd,
                     timeout=60
                 )
+                compiler_label = typescript_build_label(repo_local_path, os.path.relpath(pkg_path, repo_local_path).replace(os.sep, "/"), pkg)
+                if compiler_label:
+                    from tools.test_evidence import bounded_diagnostics
+                    compiler_suites.append({"name": compiler_label, "status": res["status"],
+                                            "logs": bounded_diagnostics(res.get("stdout", "") + "\n" + res.get("stderr", ""))})
                 if res["status"] != "SUCCESS":
                     build_passed = False
-                    logs_list.append(f"[{res['status']}] Build verification failed (npm run build in {build_cwd}):\n{res['stderr'][:500]}")
+                    from tools.test_evidence import bounded_diagnostics
+                    output = res.get("stdout", "") + "\n" + res.get("stderr", "")
+                    logs_list.append(f"[{res['status']}] Build verification failed (npm run build in {build_cwd}):\n" +
+                                     (bounded_diagnostics(output.strip(), 6000) or "No subprocess output was captured."))
+                    project_checks_passed = False
                     all_passed = False
                 else:
                     logs_list.append(f"[PASSED] Build verification passed (npm run build in {build_cwd})")
                     project_built = True
-            if "lint" in pkg.get("scripts", {}) and build_passed:
+            if "lint" in pkg.get("scripts", {}) and project_checks_passed:
                 lint = run_sandboxed_subprocess(["npm", "run", "lint"], cwd=build_cwd, timeout=60)
                 logs_list.append(f"[{lint['status']}] Lint verification (npm run lint in {build_cwd}):\n" +
                                  (lint.get("stdout", "") + "\n" + lint.get("stderr", ""))[-6000:])
                 if lint["status"] != "SUCCESS":
+                    project_checks_passed = False
                     build_passed = False
                     all_passed = False
-            if project_built and build_passed:
+            if project_built and project_checks_passed:
                 covered_projects.add(("node", os.path.abspath(build_cwd)))
         except Exception as e:
             logs_list.append(f"[ERROR] package.json build error in {build_cwd}: {e}")
@@ -418,89 +430,88 @@ async def agent_validator(state: PipelineState):
 
     test_logs = ""
     suite_failed = False
-    test_suites = []
-    suite_failure_logs = []
+    test_suites = list(compiler_suites)
+    suite_failure_logs = [(suite["name"], suite["logs"]) for suite in compiler_suites if suite["status"] != "SUCCESS"]
     if not build_passed:
-        test_logs = "Tests skipped due to build failure. Validation failed."
-    else:
-        # Discover actual project manifests and Python tests independently of
-        # the model's single-framework suggestion. Every recognized project
-        # gets a full test command; a hint cannot suppress another ecosystem.
-        from tools.test_evidence import has_python_tests, bounded_diagnostics, standalone_java_suites
-        suites = []
-        if any(safe_path_exists(repo_local_path, path) for path in ("pyproject.toml", "setup.py", "requirements.txt")) or has_python_tests(repo_local_path):
-            suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no"], repo_local_path))
-        for pkg_path in pkg_paths:
-            relative = os.path.relpath(pkg_path, repo_local_path).replace(os.sep, "/")
-            try:
-                pkg = json.loads(safe_read_text(repo_local_path, relative))
-                test = pkg.get("scripts", {}).get("test", "")
-                if test and 'echo "Error: no test specified"' not in test:
-                    suites.append((f"Node.js ({relative})", ["npm", "test"], os.path.dirname(pkg_path)))
-            except (ValueError, OSError):
-                # The build phase already reports malformed manifests.
-                continue
-        if safe_path_exists(repo_local_path, "go.mod"):
-            suites.append(("Go", ["go", "test", "./..."], repo_local_path))
-        if any(safe_path_exists(repo_local_path, path) for path in ("build.gradle", "build.gradle.kts")):
-            cmd = ["./gradlew", "test"] if safe_path_exists(repo_local_path, "gradlew") else ["gradle", "test"]
-            suites.append(("Gradle", cmd, repo_local_path))
-        elif safe_path_exists(repo_local_path, "pom.xml"):
-            suites.append(("Maven", ["mvn", "test"], repo_local_path))
-        if safe_path_exists(repo_local_path, "Cargo.toml"):
-            suites.append(("Rust", ["cargo", "test"], repo_local_path))
+        test_logs = "Build verification failed; independent test suites still run. Overall validation remains blocked.\n"
+    # Discover actual project manifests and Python tests independently of
+    # the model's single-framework suggestion. Every recognized project
+    # gets a full test command; a hint cannot suppress another ecosystem.
+    from tools.test_evidence import has_python_tests, bounded_diagnostics, standalone_java_suites
+    suites = []
+    if any(safe_path_exists(repo_local_path, path) for path in ("pyproject.toml", "setup.py", "requirements.txt")) or has_python_tests(repo_local_path):
+        suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no"], repo_local_path))
+    for pkg_path in pkg_paths:
+        relative = os.path.relpath(pkg_path, repo_local_path).replace(os.sep, "/")
+        try:
+            pkg = json.loads(safe_read_text(repo_local_path, relative))
+            test = pkg.get("scripts", {}).get("test", "")
+            if test and 'echo "Error: no test specified"' not in test:
+                suites.append((f"Node.js ({relative})", ["npm", "test"], os.path.dirname(pkg_path)))
+        except (ValueError, OSError):
+            # The build phase already reports malformed manifests.
+            continue
+    if safe_path_exists(repo_local_path, "go.mod"):
+        suites.append(("Go", ["go", "test", "./..."], repo_local_path))
+    if any(safe_path_exists(repo_local_path, path) for path in ("build.gradle", "build.gradle.kts")):
+        cmd = ["./gradlew", "test"] if safe_path_exists(repo_local_path, "gradlew") else ["gradle", "test"]
+        suites.append(("Gradle", cmd, repo_local_path))
+    elif safe_path_exists(repo_local_path, "pom.xml"):
+        suites.append(("Maven", ["mvn", "test"], repo_local_path))
+    if safe_path_exists(repo_local_path, "Cargo.toml"):
+        suites.append(("Rust", ["cargo", "test"], repo_local_path))
 
-        suites.extend((label, command, repo_local_path) for label, command in standalone_java_suites(repo_local_path))
+    suites.extend((label, command, repo_local_path) for label, command in standalone_java_suites(repo_local_path))
 
-        test_framework = state.get("knowledge_graph", {}).get("test_framework", "")
-        if not suites and test_framework:
-            cmd = _validate_and_parse_cmd(test_framework)
-            if cmd:
-                suites.append((test_framework, cmd, repo_local_path))
+    test_framework = state.get("knowledge_graph", {}).get("test_framework", "")
+    if not suites and test_framework:
+        cmd = _validate_and_parse_cmd(test_framework)
+        if cmd:
+            suites.append((test_framework, cmd, repo_local_path))
+        else:
+            test_logs += "\nConfigured test command was rejected by the command registry.\n"
+            suite_failed = True
+            all_passed = False
+
+    for label, cmd, cwd in suites:
+        if label.startswith("Java ("):
+            res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60, read_only_repo=True)
+        else:
+            res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
+        output = res.get("stdout", "") + "\n" + res.get("stderr", "")
+        effective_status = classify_test_suite_status(label, res)
+        test_suites.append({"name": label, "status": effective_status,
+                            "logs": bounded_diagnostics(output)})
+        test_logs += f"\n[{label} Test Results: {effective_status}]\n{bounded_diagnostics(output)}\n"
+        if effective_status not in {"SUCCESS", "NO_TESTS"}:
+            suite_failed = True
+            all_passed = False
+            suite_failure_logs.append(("Python" if "pytest" in cmd else label, output))
+    if not suites:
+        test_logs += "\nNo recognized test frameworks found to execute.\n"
+
+    # A previously discovered test contract must be checked again. In a
+    # polyglot repository, another passing suite cannot replace a missing
+    # or emptied suite (e.g. removed script, filtered or skipped tests).
+    expected = {suite["name"] for suite in (state.get("baseline_test_suites") or [])
+                if suite.get("status") in {"SUCCESS", "FAILED", "UNAVAILABLE", "SKIPPED"}}
+    # Older checkpoints may have mapped test evidence but no baseline list.
+    expected.update(((issue.get("original_finding") or {}).get("test_evidence") or {}).get("suite")
+                    for issue in state.get("investigated_issues", []))
+    final = {suite["name"]: suite for suite in test_suites}
+    for label in sorted(expected - {None, ""}):
+        observed = final.get(label)
+        if observed is None or observed["status"] == "NO_TESTS":
+            diagnostic = (f"{label}: previously discovered test contract "
+                          "was not executed during final validation; review required.")
+            if observed is None:
+                test_suites.append({"name": label, "status": "UNAVAILABLE", "logs": diagnostic})
             else:
-                test_logs += "\nConfigured test command was rejected by the command registry.\n"
-                suite_failed = True
-                all_passed = False
-
-        for label, cmd, cwd in suites:
-            if label.startswith("Java ("):
-                res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60, read_only_repo=True)
-            else:
-                res = run_sandboxed_subprocess(cmd, cwd=cwd, timeout=60)
-            output = res.get("stdout", "") + "\n" + res.get("stderr", "")
-            effective_status = classify_test_suite_status(label, res)
-            test_suites.append({"name": label, "status": effective_status,
-                                "logs": bounded_diagnostics(output)})
-            test_logs += f"\n[{label} Test Results: {effective_status}]\n{bounded_diagnostics(output)}\n"
-            if effective_status not in {"SUCCESS", "NO_TESTS"}:
-                suite_failed = True
-                all_passed = False
-                suite_failure_logs.append(("Python" if "pytest" in cmd else label, output))
-        if not suites:
-            test_logs += "\nNo recognized test frameworks found to execute.\n"
-
-        # A previously discovered test contract must be checked again. In a
-        # polyglot repository, another passing suite cannot replace a missing
-        # or emptied suite (e.g. removed script, filtered or skipped tests).
-        expected = {suite["name"] for suite in (state.get("baseline_test_suites") or [])
-                    if suite.get("status") in {"SUCCESS", "FAILED", "UNAVAILABLE", "SKIPPED"}}
-        # Older checkpoints may have mapped test evidence but no baseline list.
-        expected.update(((issue.get("original_finding") or {}).get("test_evidence") or {}).get("suite")
-                        for issue in state.get("investigated_issues", []))
-        final = {suite["name"]: suite for suite in test_suites}
-        for label in sorted(expected - {None, ""}):
-            observed = final.get(label)
-            if observed is None or observed["status"] == "NO_TESTS":
-                diagnostic = (f"{label}: previously discovered test contract "
-                              "was not executed during final validation; review required.")
-                if observed is None:
-                    test_suites.append({"name": label, "status": "UNAVAILABLE", "logs": diagnostic})
-                else:
-                    observed["logs"] += "\n" + diagnostic
-                    observed["status"] = "UNAVAILABLE"
-                test_logs += "\n" + diagnostic + "\n"
-                suite_failed = True
-                all_passed = False
+                observed["logs"] += "\n" + diagnostic
+                observed["status"] = "UNAVAILABLE"
+            test_logs += "\n" + diagnostic + "\n"
+            suite_failed = True
+            all_passed = False
 
     investigated_issues = state.get("investigated_issues", [])
     from tools.test_evidence import collection_import_patch_ids, failed_patch_ids, suite_failure_targets, bounded_diagnostics
@@ -569,7 +580,7 @@ async def agent_validator(state: PipelineState):
             "failed_issue_ids": failed_issue_ids,
             "build_failed": not build_passed,
             "suite_failed": suite_failed,
-            "tests_executed": any(suite["status"] == "SUCCESS" for suite in test_suites) and not suite_failed,
+            "tests_executed": any(suite["status"] == "SUCCESS" and not suite["name"].startswith("TypeScript build (") for suite in test_suites) and not suite_failed,
             "test_suites": test_suites,
             "retryable_failures": bool(failed_issue_ids),
             "issue_description": issue_desc,

@@ -149,8 +149,10 @@ def enrich_findings(repo, findings, logs, suite="Python"):
                 finding["test_evidence"] = target
             continue
         updated.append({"file": target["file"], "line": target["line"], "symbol": target["symbol"],
-                        "tool": ("java_test_baseline" if suite.startswith("Java (") else {"Python": "pytest_baseline", "Go": "go_test_baseline", "Rust": "rust_test_baseline"}.get(suite, "node_test_baseline")), "category": "functional", "severity": "HIGH",
-                        "issue": f"Existing test failure involving {target['symbol']}; inspect the test contract and implementation.",
+                        "tool": ("typescript_build_baseline" if suite.startswith("TypeScript build (") else "java_test_baseline" if suite.startswith("Java (") else {"Python": "pytest_baseline", "Go": "go_test_baseline", "Rust": "rust_test_baseline"}.get(suite, "node_test_baseline")), "category": "functional", "severity": "HIGH",
+                        "issue": (f"Existing TypeScript compiler error in {target['symbol']}; inspect the compiler diagnostic and declared type contract."
+                                  if suite.startswith("TypeScript build (") else
+                                  f"Existing test failure involving {target['symbol']}; inspect the test contract and implementation."),
                         "test_evidence": target})
     return updated
 
@@ -222,7 +224,7 @@ def failed_patch_ids(repo, logs, patches, issues, suite="Python"):
 # Native Node TAP, Go's test runner and Rust's test harness all report failed
 # test identities. Restrict mapping to straightforward, local source contracts;
 # avoid guessing when a test exercises several implementation functions.
-BASELINE_TOOLS = {"pytest_baseline", "node_test_baseline", "go_test_baseline", "rust_test_baseline", "java_test_baseline"}
+BASELINE_TOOLS = {"typescript_build_baseline", "pytest_baseline", "node_test_baseline", "go_test_baseline", "rust_test_baseline", "java_test_baseline"}
 
 
 def _read(repo, path):
@@ -501,7 +503,52 @@ def java_failure_targets(repo, logs, suite):
     return [_target(implementation, *candidates[0], f"{test}::main:{index + 1}", frame[0].strip(), snippet)]
 
 
+def typescript_build_label(repo, manifest, package):
+    """Recognize explicit standalone no-emit compiler builds, not arbitrary scripts."""
+    from tools.safe_repo import safe_path_exists
+    scripts = package.get("scripts", {})
+    dependencies = {**package.get("dependencies", {}), **package.get("devDependencies", {})}
+    config = os.path.join(os.path.dirname(manifest), "tsconfig.json")
+    if ("typescript" in dependencies and scripts.get("build", "").strip() in
+            {"tsc --noEmit", "tsc --noEmit --pretty false"} and
+            safe_path_exists(repo, config)):
+        return f"TypeScript build ({manifest})"
+    return None
+
+
+def typescript_failure_targets(repo, logs, manifest):
+    """Map ordinary tsc diagnostics to actual local implementation functions only."""
+    import posixpath
+    result = []
+    pattern = r"(?m)^([^\r\n():]+\.(?:ts|tsx))\((\d+),(\d+)\): error (TS\d+): ([^\r\n]+)"
+    for match in list(re.finditer(pattern, logs))[:_MAX_FAILURES]:
+        raw, line, _, code, message = match.groups()
+        raw = raw.replace("\\", "/")
+        if raw.startswith("/sandbox/repo/"):
+            path = raw.removeprefix("/sandbox/repo/")
+        elif raw.startswith("/") or ".." in raw.split("/"):
+            continue
+        else:
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(manifest), raw))
+        if is_test_file(path) or path.endswith(".d.ts") or set(path.split("/")) & _IGNORED:
+            continue
+        source = _read(repo, path)
+        line = int(line)
+        if not source or not 1 <= line <= len(source.splitlines()):
+            continue
+        defs = list(_definitions(source, r"^(?:export\s+)?(?:async\s+)?function\s+([\w$]+)\s*\("))
+        candidates = [(name, start, end) for name, start, end in defs if start <= line <= end]
+        if len(candidates) != 1:
+            continue
+        name, start, end = candidates[0]
+        result.append(_target(path, name, start, end, f"{path}:{line}", f"{code}: {message}",
+                              "\n".join(source.splitlines()[start-1:end])))
+    return _combine(result)
+
+
 def suite_failure_targets(repo, logs, suite="Python"):
+    if suite.startswith("TypeScript build (") and suite.endswith(")"):
+        return typescript_failure_targets(repo, logs, suite[len("TypeScript build ("):-1])
     if suite == "Python":
         return pytest_failure_targets(repo, logs)
     if suite.startswith("Node.js (") and suite.endswith(")"):
@@ -551,7 +598,11 @@ def collect_baseline_evidence(repo, findings, notes):
         suites.append(("Python", ["python", "-m", "pytest", "--tb=short", "-q", "--color=no", "-p", "no:cacheprovider"], repo, prepare_python_dependencies))
     for path in node_manifest_paths(repo):
         try:
-            script = json.loads(_read(repo, path)).get("scripts", {}).get("test", "")
+            package = json.loads(_read(repo, path))
+            script = package.get("scripts", {}).get("test", "")
+            compiler_label = typescript_build_label(repo, path, package)
+            if compiler_label:
+                suites.append((compiler_label, ["node", "node_modules/typescript/bin/tsc", "--noEmit", "--pretty", "false"], os.path.dirname(os.path.join(repo, path)), prepare_node_dependencies))
             if script and 'echo "Error: no test specified"' not in script:
                 suites.append((f"Node.js ({path})", ["npm", "test"], os.path.dirname(os.path.join(repo, path)), prepare_node_dependencies))
         except (ValueError, AttributeError, TypeError):
@@ -581,11 +632,11 @@ def collect_baseline_evidence(repo, findings, notes):
                 if status == "FAILED":
                     updated = enrich_findings(repo, updated, logs, suite=label)
                     mapped = len(suite_failure_targets(repo, logs, suite=label))
-                    notes.append(f"{label} baseline tests failed; {mapped} implementation symbols have mapped test evidence. Unmapped failures require validation review.")
+                    notes.append(f"{label} baseline {'compiler check' if label.startswith('TypeScript build (') else 'tests'} failed; {mapped} implementation symbols have mapped {'compiler' if label.startswith('TypeScript build (') else 'test'} evidence. Unmapped failures require validation review.")
                     if not mapped:
                         notes.append(f"{label} baseline diagnostic: {bounded_diagnostics(logs.strip(), 1200) or 'No test output was captured.'}")
                 if status == "SUCCESS":
-                    notes.append(f"{label} baseline test command succeeded; final validation still runs all recognized suites.")
+                    notes.append(f"{label} baseline {'compiler check' if label.startswith('TypeScript build (') else 'test command'} succeeded; final validation still runs all recognized suites.")
                 elif status in {"NO_TESTS", "SKIPPED"}:
                     notes.append(f"{label} baseline runner reported no executed passing tests ({status}); no baseline pass is claimed.")
                 elif status != "FAILED":
