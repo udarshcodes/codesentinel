@@ -92,3 +92,24 @@ def test_proc_credential_isolation(monkeypatch):
     
     assert "GITHUB_TOKEN" not in safe_env
     assert "TEST_GITHUB_SECRET" not in str(safe_env)
+
+
+@pytest.mark.asyncio
+async def test_repo_mapper_exhaustion_cleans_unpublished_checkout(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from agents import repo_mapper
+    from tools.llm_router import LLMExhaustionError
+
+    monkeypatch.setenv("TEMP_REPO_PATH", str(tmp_path))
+    monkeypatch.setattr(repo_mapper, "GROQ_API_KEYS", ["test-key"])
+    def clone(_url, path, _token):
+        with open(os.path.join(path, "app.py"), "w") as source:
+            source.write("print('fixture')\n")
+    monkeypatch.setattr("tools.subprocess_runner.clone_github_repo", clone)
+    monkeypatch.setattr(repo_mapper.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="app.py"))
+    async def exhaust(*args, **kwargs):
+        raise LLMExhaustionError("WAITING_FOR_LLM_CAPACITY", "test-model", 300.0, "rate limited")
+    monkeypatch.setattr(repo_mapper, "invoke_llm", exhaust)
+    with pytest.raises(LLMExhaustionError):
+        await repo_mapper.agent_repo_mapper({"repo_url": "https://github.com/test/repo"})
+    assert list(tmp_path.iterdir()) == []

@@ -63,3 +63,36 @@ async def test_scheduler_recovers_waiting_task():
     p_state = json.loads(row[1])
     assert p_state.get("llm_waiting_state") is False
     assert p_state.get("next_retry") is None
+
+
+def test_first_agent_exhaustion_cooldown_and_fencing():
+    from datetime import datetime, timezone, timedelta
+    from uuid import uuid4
+
+    task_id = str(uuid4())
+    JobManager.create_job(task_id, "https://github.com/test/repo", commit_sha="a" * 40)
+    first_attempt = JobManager.claim_waiting_job(task_id)
+    assert first_attempt
+    JobManager.add_worker_event(
+        task_id, first_attempt, "STARTING", "pipeline_started",
+        {"repo_url": "https://github.com/test/repo"}, datetime.now(timezone.utc).isoformat()
+    )
+    future = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    checkpoint = {"repo_url": "https://github.com/test/repo", "last_completed_node": ""}
+    assert not JobManager.set_worker_waiting_capacity(task_id, "wrong-attempt", future, checkpoint)
+    assert JobManager.get_job(task_id)["status"] == "STARTING"
+    assert JobManager.set_worker_waiting_capacity(task_id, first_attempt, future, checkpoint)
+    assert JobManager.get_job(task_id)["status"] == "WAITING_FOR_LLM_CAPACITY"
+    assert JobManager.claim_waiting_job(task_id) is None
+
+    past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE jobs SET next_retry = ? WHERE task_id = ?", (past, task_id))
+    second_attempt = JobManager.claim_waiting_job(task_id)
+    assert second_attempt and second_attempt != first_attempt
+    assert not JobManager.set_worker_waiting_capacity(task_id, first_attempt, future, checkpoint)
+    job = JobManager.get_job(task_id)
+    assert job["status"] == "DISPATCHING"
+    assert job["worker_attempt_id"] == second_attempt
+    assert job["pipeline_state"]["last_completed_node"] == ""
+    assert not job["pipeline_state"]["llm_waiting_state"]

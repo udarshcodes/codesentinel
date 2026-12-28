@@ -12,7 +12,8 @@ import datetime
 
 client = TestClient(app)
 
-def test_llm_exhaustion_valid_request(monkeypatch):
+@pytest.mark.parametrize("initial_status", ["STARTING", "RUNNING"])
+def test_llm_exhaustion_valid_request(monkeypatch, initial_status):
     """
     Tests that a valid LLMExhaustionRequest returns 200 and correctly updates
     the database with WAITING_FOR_LLM_CAPACITY, next_retry, and atomic pipeline_state.
@@ -24,12 +25,12 @@ def test_llm_exhaustion_valid_request(monkeypatch):
     
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("UPDATE jobs SET status = 'RUNNING', worker_attempt_id = ? WHERE task_id = ?", (attempt_id, task_id))
+    cursor.execute("UPDATE jobs SET status = ?, worker_attempt_id = ? WHERE task_id = ?", (initial_status, attempt_id, task_id))
     conn.commit()
     conn.close()
 
     async def mock_validate(*args, **kwargs):
-        return {"worker_attempt_id": attempt_id, "status": "RUNNING", "repo_url": "https://github.com/test/repo"}
+        return {"worker_attempt_id": attempt_id, "status": initial_status, "repo_url": "https://github.com/test/repo"}
     monkeypatch.setattr("api.worker_auth.validate_worker_attempt", mock_validate)
 
     payload = {

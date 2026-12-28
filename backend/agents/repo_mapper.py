@@ -198,7 +198,9 @@ Return ONLY valid JSON with keys: 'language', 'framework', 'modules', 'api_endpo
         except Exception as e:
             from tools.llm_router import LLMExhaustionError
             if isinstance(e, LLMExhaustionError):
-                raise e
+                # No node result has been emitted, so the worker does not own this path yet.
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                raise
             print(f"[RepoMapper] LLM error: {e}")
             knowledge_graph = {
                 "language": "unknown",
