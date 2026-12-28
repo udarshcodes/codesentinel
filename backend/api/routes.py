@@ -869,40 +869,66 @@ async def retry_pr_creation(request: Request, task_id: str, background_tasks: Ba
 
     _validate_view_token(request, job)
 
-    if job["status"] not in ["FAILED", "COMPLETED", "NEEDS_REVIEW"]:
-        raise HTTPException(400, "Job must be in a terminal state to retry PR creation")
-
     import json
     from api.db import get_connection
     conn = get_connection()
     cursor = conn.cursor()
     try:
         conn.transaction()
-        cursor.execute(getattr(cursor, 'for_update', lambda q: q)("SELECT pipeline_state FROM jobs WHERE task_id = ?"), (task_id,))
+        cursor.execute(getattr(cursor, 'for_update', lambda q: q)(
+            "SELECT status, pipeline_state, commit_sha, approval_decision FROM jobs WHERE task_id = ?"), (task_id,))
         row = cursor.fetchone()
         if not row:
             raise HTTPException(404, "Job not found")
-            
-        p_state = json.loads(row[0] or "{}")
-        p_state["pr_error"] = None
-        p_state["pr_url"] = None
-        p_state["pr_state"] = None
-        p_state["last_completed_node"] = "security_verifier"
-        
+        status, saved_state, pinned_sha, approval_decision = row
+        p_state = json.loads(saved_state or "{}")
+        if status not in ("FAILED", "COMPLETED", "NEEDS_REVIEW"):
+            raise HTTPException(409, "Job is not in a terminal state.")
+        if p_state.get("pr_url"):
+            raise HTTPException(409, "A pull request already exists; retrying could duplicate it.")
+        applied = [p for p in p_state.get("patches", []) if isinstance(p, dict) and p.get("applied")]
+        if (p_state.get("pr_retry_safe") is not True
+                or p_state.get("last_completed_node") != "pr_author"
+                or not p_state.get("pr_error")
+                or approval_decision == "rejected"
+                or p_state.get("approval_decision") == "rejected"
+                or p_state.get("awaiting_approval")
+                or not re.fullmatch(r"[a-fA-F0-9]{40}", pinned_sha or "")
+                or p_state.get("commit_sha") != pinned_sha
+                or not applied
+                or not all(p.get("file") and p.get("patch_text") for p in applied)):
+            raise HTTPException(409, "Publication retry cannot be proved safe. Review the existing run and remote repository first.")
+        # Explicit, authorized reopening, not a general terminal transition.
+        # Invalidate the previous worker lease and consume the one-shot permission.
+        p_state.update(pr_error=None, pr_url=None, pr_state=None,
+                       pr_retry_safe=False, pr_retry_requested=True,
+                       status="WAITING_FOR_DISPATCH")
+        JobManager.validate_state_consistency(cursor, task_id, "WAITING_FOR_DISPATCH", p_state)
         cursor.execute(
-            "UPDATE jobs SET pipeline_state = ?, status = 'QUEUED' WHERE task_id = ?",
-            (json.dumps(p_state), task_id)
-        )
+            "UPDATE jobs SET pipeline_state = ?, status = 'WAITING_FOR_DISPATCH', "
+            "dispatch_count = 0, worker_attempt_id = NULL, next_retry = NULL, "
+            "dispatch_attempted_at = NULL, worker_started_at = NULL, worker_heartbeat_at = NULL, "
+            "last_dispatch_error = NULL, updated_at = ? WHERE task_id = ? AND status = ?",
+            (json.dumps(p_state), datetime.now(timezone.utc).isoformat(), task_id, status))
+        if cursor.rowcount != 1:
+            raise HTTPException(409, "Job was already reopened.")
         conn.commit()
-    except Exception as e:
+    except HTTPException:
         conn.rollback()
-        raise HTTPException(500, f"Database error: {str(e)}")
+        raise
+    except Exception:
+        conn.rollback()
+        raise HTTPException(500, "Unable to queue publication retry.") from None
     finally:
         conn.close()
 
     worker_attempt_id = await asyncio.to_thread(JobManager.claim_waiting_job, task_id)
     if not worker_attempt_id:
-        raise HTTPException(500, "Failed to claim job for retry")
+        # A scheduler may have claimed the same waiting job. Never dispatch twice.
+        current = JobManager.get_job(task_id)
+        if current and current["status"] in ("DISPATCHING", "RUNNING", "WAITING_FOR_DISPATCH"):
+            return {"status": "accepted"}
+        raise HTTPException(409, "Retry was queued but is no longer dispatchable; inspect job state.")
 
     base_url = str(request.base_url).rstrip("/")
     if request.headers.get("x-forwarded-proto") == "https" and base_url.startswith("http://"):
