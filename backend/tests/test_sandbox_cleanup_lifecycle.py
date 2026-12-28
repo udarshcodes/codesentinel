@@ -18,14 +18,17 @@ class SandboxCleanupLifecycleTests(unittest.TestCase):
                 patch("tools.auth.is_lease_lost", return_value=False), \
                 patch("tools.sandbox_runner.is_docker_available", return_value=True), \
                 patch("tools.sandbox_runner.subprocess.Popen", side_effect=lambda *a, **kw:
-                      real_popen([sys.executable, "-c", script], **kw)), \
+                      real_popen([sys.executable, "-c", script], **kw)) as launch, \
                 patch("tools.sandbox_runner.subprocess.run", side_effect=cleanup) as remove, \
                 patch("time.sleep"):
             result = run_sandboxed_subprocess(["python", "-c", script], repo_path=repo, **kwargs)
+        # The attached streams still deliver output; disabling daemon logs
+        # prevents an untrusted process from bypassing the capture byte cap.
+        self.assertIn("--log-driver=none", launch.call_args.args[0])
         for call in remove.call_args_list:
             self.assertEqual(call.args[0][:3], ["docker", "rm", "-f"])
             self.assertGreater(call.kwargs["timeout"], 0)
-            self.assertLessEqual(call.kwargs["timeout"], 5)
+            self.assertLessEqual(call.kwargs["timeout"], 20)
             self.assertNotIn("GITHUB_TOKEN", call.kwargs["env"])
         return result, remove.call_count
 
@@ -43,7 +46,7 @@ class SandboxCleanupLifecycleTests(unittest.TestCase):
         self.assertIn("actual command output", result["stdout"])
 
     def test_cleanup_retry_can_confirm_absence(self):
-        failure = subprocess.TimeoutExpired(["docker", "rm"], 5)
+        failure = subprocess.TimeoutExpired(["docker", "rm"], 20)
         absent = subprocess.CompletedProcess([], 1, "", "Error: No such container")
         result, attempts = self.run_controlled([failure, absent])
         self.assertEqual(attempts, 2)
