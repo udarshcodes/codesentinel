@@ -985,18 +985,28 @@ class JobManager:
         
         try:
             conn.transaction()
-            cursor.execute("SELECT status, worker_attempt_id FROM jobs WHERE task_id = ?", (task_id,))
+            cursor.execute(getattr(cursor, 'for_update', lambda q: q)(
+                "SELECT status, worker_attempt_id, pipeline_state FROM jobs WHERE task_id = ?"), (task_id,))
             row = cursor.fetchone()
             if not row:
                 raise ValueError("Task not found")
-                
-            current_status, current_attempt = row
+
+            current_status, current_attempt, saved_state = row
             if worker_attempt_id != current_attempt:
                 raise ValueError("Stale worker attempt")
                 
             if current_status == "WAITING_FOR_APPROVAL":
                 raise ValueError("Worker state persistence is forbidden while human approval is pending")
-                
+            saved = json.loads(saved_state or "{}")
+            if (saved.get("pr_publication_started") is True
+                    and (pipeline_state.get("last_completed_node") != "pr_author"
+                         or not saved.get("pr_publication_id")
+                         or pipeline_state.get("pr_publication_id") != saved["pr_publication_id"]
+                         or pipeline_state.get("pr_publication_started") is not False)):
+                raise ValueError("Publication checkpoint cannot be overwritten by earlier progress")
+            if current_status in cls.TERMINAL_STATES:
+                raise ValueError("Task is already terminal")
+
             if current_status == status:
                 cls.validate_state_consistency(cursor, task_id, status, pipeline_state)
                 cursor.execute(
@@ -1028,6 +1038,45 @@ class JobManager:
             conn.close()
             
         return success
+
+    @classmethod
+    def begin_publication(cls, task_id: str, attempt_id: str) -> str:
+        """Reserve the external side effect atomically before any Git push."""
+        conn = get_connection()
+        try:
+            conn.transaction()
+            cursor = conn.cursor()
+            cursor.execute(getattr(cursor, 'for_update', lambda q: q)(
+                "SELECT status, worker_attempt_id, pipeline_state FROM jobs WHERE task_id = ?"),
+                (task_id,))
+            row = cursor.fetchone()
+            if not row or row[0] != "RUNNING" or not attempt_id or row[1] != attempt_id:
+                raise ValueError("Publication requires the current running worker")
+            saved = json.loads(row[2] or "{}")
+            if saved.get("pr_publication_started") or saved.get("pr_url"):
+                raise ValueError("Publication already started; reconcile remote state before retry")
+            if saved.get("approval_decision") == "rejected" or saved.get("awaiting_approval"):
+                raise ValueError("Publication cannot bypass approval")
+            if saved.get("last_completed_node") == "pr_author" and saved.get("pr_retry_in_progress") is not True:
+                raise ValueError("Publication already finished")
+            import uuid
+            publication_id = str(uuid.uuid4())
+            saved["pr_publication_started"] = True
+            saved["pr_publication_id"] = publication_id
+            saved["pr_retry_in_progress"] = False
+            cursor.execute("UPDATE jobs SET pipeline_state = ?, updated_at = ?, worker_heartbeat_at = ? "
+                           "WHERE task_id = ? AND worker_attempt_id = ? AND status = 'RUNNING'",
+                           (json.dumps(saved), datetime.now(timezone.utc).isoformat(),
+                            datetime.now(timezone.utc).isoformat(), task_id, attempt_id))
+            if cursor.rowcount != 1:
+                raise ValueError("Publication lease changed")
+            conn.commit()
+            return publication_id
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     @classmethod
     def claim_waiting_job(cls, task_id: str) -> Optional[str]:
@@ -1125,7 +1174,7 @@ class JobManager:
             status, dispatch_count, hb_at, dispatch_at, current_attempt, p_state_str = row
             dispatch_count = dispatch_count or 0
             
-            if status not in ("DISPATCHING", "RUNNING"):
+            if status not in ("DISPATCHING", "STARTING", "RUNNING"):
                 conn.rollback()
                 return None
                 
@@ -1159,12 +1208,25 @@ class JobManager:
                 conn.rollback()
                 return None
                 
-            if dispatch_count >= 3:
-                if cls._is_valid_transition(status, "FAILED"):
-                    cls.transition_job_state(cursor, task_id, "FAILED", timestamp=now)
-                    conn.commit()
+            saved = json.loads(p_state_str or "{}")
+            publication_uncertain = (saved.get("pr_publication_started") is True
+                                     or (saved.get("last_completed_node") == "pr_author"
+                                         and saved.get("pr_retry_requested") is not True))
+            if publication_uncertain or dispatch_count >= 3:
+                target = "NEEDS_REVIEW" if publication_uncertain and status == "RUNNING" else "FAILED"
+                reason = ("Interrupted publication; review remote state before retry."
+                          if publication_uncertain else "Worker recovery attempt limit reached.")
+                if publication_uncertain:
+                    saved["pr_retry_safe"] = False
+                    saved["pr_error"] = saved.get("pr_error") or reason
+                saved["status"] = target
+                cls.transition_job_state(
+                    cursor, task_id, target, pipeline_state=saved, timestamp=now,
+                    extra_updates={"worker_attempt_id": None}, event_name="pipeline_review_required"
+                    if target == "NEEDS_REVIEW" else "pipeline_error", event_data={"error": reason})
+                conn.commit()
                 return None
-                
+
             import uuid
             worker_attempt_id = str(uuid.uuid4())
             
@@ -1178,14 +1240,8 @@ class JobManager:
             
             event_data = {"reason": "stale_attempt"}
             
-            # Perform transition natively since STALE_WORKER_RECOVERY bypass is removed from normal transitions
-            import json
-            pipeline_state = {}
-            if p_state_str:
-                try:
-                    pipeline_state = json.loads(p_state_str)
-                except Exception:
-                    pass
+            # Preserve the recovered checkpoint.
+            pipeline_state = saved
             
             if status == "WAITING_FOR_APPROVAL":
                 conn.rollback()
@@ -1372,6 +1428,10 @@ class JobManager:
             p_state_str, current_worker_id, cred_row = cls.validate_approval_context(cursor, task_id, approval_cycle_id, fix_id)
             credential_id, cred_worker_id, db_token, expires_at = cred_row
             
+            if decision not in ("approved", "rejected"):
+                raise ValueError("Invalid approval decision")
+            if cred_worker_id and cred_worker_id != current_worker_id:
+                raise ValueError("Stale worker approval credential")
             if not db_token or not hmac.compare_digest(db_token, hashed_token):
                 raise ValueError("Invalid approval_token")
 
@@ -1438,9 +1498,12 @@ class JobManager:
 
             # Mark credential as used
             cursor.execute(
-                "UPDATE approval_credentials SET status = 'used', used_at = ?, decision = ? WHERE approval_cycle_id = ? AND token_hash = ?",
-                (now, decision, approval_cycle_id, hashed_token)
+                "UPDATE approval_credentials SET status = 'used', used_at = ?, decision = ? "
+                "WHERE task_id = ? AND fix_id = ? AND approval_cycle_id = ? AND token_hash = ? AND status = 'active'",
+                (now, decision, task_id, fix_id, approval_cycle_id, hashed_token)
             )
+            if cursor.rowcount != 1:
+                raise ValueError("Approval already resolved")
             
             cls.validate_state_consistency(cursor, task_id, new_status, p_state)
             
@@ -1508,7 +1571,7 @@ class JobManager:
         
         try:
             conn.transaction()
-            cursor.execute(getattr(cursor, 'for_update', lambda q: q)("SELECT task_id, repo_url, status, commit_sha, dispatch_attempted_at, worker_heartbeat_at, next_retry FROM jobs WHERE status IN ('WAITING_FOR_LLM_CAPACITY', 'WAITING_FOR_DISPATCH', 'DISPATCHING', 'RUNNING')"))
+            cursor.execute(getattr(cursor, 'for_update', lambda q: q)("SELECT task_id, repo_url, status, commit_sha, dispatch_attempted_at, worker_heartbeat_at, next_retry FROM jobs WHERE status IN ('WAITING_FOR_LLM_CAPACITY', 'WAITING_FOR_DISPATCH', 'DISPATCHING', 'STARTING', 'RUNNING')"))
             rows = cursor.fetchall()
             
             for task_id, repo_url, status, commit_sha, dispatch_attempted_at, worker_heartbeat_at, next_retry in rows:
@@ -1534,7 +1597,7 @@ class JobManager:
                         "commit_sha": commit_sha or "",
                         "status": status
                     })
-                elif status in ("DISPATCHING", "RUNNING"):
+                elif status in ("DISPATCHING", "STARTING", "RUNNING"):
                     stale = False
                     if worker_heartbeat_at:
                         try:
