@@ -1,6 +1,7 @@
 import os
 import json
 import shlex
+import re
 from models.pipeline_state import PipelineState
 from tools.confidence_calc import calculate_pipeline_confidence
 from tools.pipeline_outcome import invalidated_security_evidence
@@ -46,6 +47,38 @@ def _validate_and_parse_cmd(cmd_str: str) -> list[str]:
             except ValueError:
                 return []
     return []
+
+
+def node_syntax_failure_ids(repo, target_file, diagnostic, applied_attempts):
+    """Prefer a unique accepted diff adding the exact diagnosed source line.
+
+    Node reports a final-workspace path/line. Earlier patches can shift line
+    numbers, so only compare the actual source line, not stale diff offsets.
+    If attribution is ambiguous, limit retries to the affected file.
+    """
+    candidates = [p for p in applied_attempts if p.get("file") == target_file
+                  and p.get("patch_id") is not None]
+    ids = list(dict.fromkeys(p["patch_id"] for p in candidates))
+    relative = target_file.replace("\\", "/")
+    paths = {relative, "./" + relative, "/sandbox/repo/" + relative,
+             os.path.abspath(os.path.join(repo, target_file)).replace("\\", "/")}
+    match = re.search(r"(?m)^(" + "|".join(re.escape(p) for p in sorted(paths))
+                      + r"):(\d+)(?::\d+)?\s*$", diagnostic.replace("\\", "/"))
+    if not match:
+        return ids
+    try:
+        lines = safe_read_text(repo, target_file).splitlines()
+        line_no = int(match[2])
+        if not 1 <= line_no <= len(lines):
+            return ids
+        line = lines[line_no - 1]
+    except (OSError, ValueError):
+        return ids
+    if not line.strip() or lines.count(line) != 1:
+        return ids
+    owners = list(dict.fromkeys(p["patch_id"] for p in candidates
+                               if ("+" + line) in (p.get("diff") or "").splitlines()))
+    return owners if len(owners) == 1 else ids
 
 
 async def agent_validator(state: PipelineState):
@@ -116,6 +149,7 @@ async def agent_validator(state: PipelineState):
     passed_files = set()
     deferred_files = {}
     covered_projects = set()
+    node_checks = {}
 
     # Earlier rejected attempts must not invalidate a later successful repair.
     latest_attempts = {}
@@ -152,13 +186,14 @@ async def agent_validator(state: PipelineState):
                 logs_list.append(f"[{res['status']}] {target_file} - {res['stderr']}")
                 all_passed = False
 
-        # JS files: syntax check with node --check (only plain JS)
-        elif target_file.endswith((".js", ".mjs")):
-            res = run_sandboxed_subprocess(["node", "--check", target_file], cwd=repo_local_path, timeout=30)
+        # Plain JS must parse in its actual Node module mode. A successful
+        # unrelated build cannot establish syntax for a file Node rejected.
+        elif target_file.endswith((".js", ".mjs", ".cjs")):
+            if target_file not in node_checks:
+                node_checks[target_file] = run_sandboxed_subprocess(["node", "--check", target_file], cwd=repo_local_path, timeout=30)
+            res = node_checks[target_file]
             if res["status"] == "SUCCESS":
                 logs_list.append(f"[PASSED] {target_file} - syntax OK")
-            elif "Unexpected token" in res["stderr"] or "Cannot use import" in res["stderr"]:
-                logs_list.append(f"[DEFERRED] {target_file} - ES module / JSX requires project build")
             elif res["status"] == "UNAVAILABLE":
                 logs_list.append(f"[UNAVAILABLE] {target_file} - node not available for syntax check")
             else:
@@ -290,7 +325,11 @@ async def agent_validator(state: PipelineState):
             entry = deferred_files.setdefault(target_file, {"project": (language, project), "ids": []})
             entry["ids"].append(patch.get("patch_id"))
         if any(any(f"[{status}]" in log for status in ("FAILED", "ERROR", "TIMEOUT", "UNAVAILABLE", "SKIPPED")) for log in file_logs):
-            failed_issue_ids.append(patch.get("patch_id"))
+            if target_file in node_checks and node_checks[target_file]["status"] == "FAILED":
+                diagnostic = node_checks[target_file].get("stderr", "")
+                failed_issue_ids.extend(node_syntax_failure_ids(repo_local_path, target_file, diagnostic, applied_attempts.values()))
+            else:
+                failed_issue_ids.append(patch.get("patch_id"))
             passed_files.discard(target_file)
             all_passed = False
         elif any("[PASSED]" in log for log in file_logs):
