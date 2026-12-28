@@ -339,3 +339,15 @@ it('links fallback diagnostics to unique original findings and keeps deferred cy
   expect(screen.queryByText('Batch Fallback Findings:')).toBeNull();
   expect(screen.queryByText('Deferred Cycle Findings:')).toBeNull();
 });
+
+it('shows explicit approval denial and no pending downstream stages or retry action', () => {
+  const state = { status: 'NEEDS_REVIEW', approval_decision: 'rejected', awaiting_approval: false,
+    completed_nodes: ['repo_mapper', 'dependency_analyzer', 'static_analysis', 'bug_investigator', 'repair_planner'],
+    patches: [], repair_plan: [{ fix_id: 'fix-a', status: 'rejected' }] };
+  render(<><PipelineView state={state} /><PRSummary state={state} /></>);
+  expect(screen.getByRole('heading', { name: 'Approval Denied' })).toBeTruthy();
+  expect(screen.getAllByText('Approval Denied — Remediation Stopped').length).toBe(2);
+  expect(screen.getAllByText('Not Run').length).toBe(6);
+  expect(screen.queryByText('Waiting')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry Pull Request Creation' })).toBeNull();
+});

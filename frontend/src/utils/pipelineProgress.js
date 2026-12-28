@@ -82,6 +82,12 @@ export function reconstructProgress(state) {
   };
 }
 
+// A denied approval terminates dispatch. Preserve earlier evidence, if any.
+export function isApprovalDeniedOutcome(state) {
+  return state.status === 'NEEDS_REVIEW' && !state.awaiting_approval &&
+    (state.approval_decision === 'rejected' || state.approval_state === 'rejected');
+}
+
 // A terminal run with no selected repairs never attempted GitHub publication.
 export function isNoRepairOutcome(state) {
   return ['COMPLETED', 'NEEDS_REVIEW'].includes(state.status) &&
@@ -94,6 +100,12 @@ export function getAgentStatus(agentKey, state, flags) {
 
   if (isAgentError) return { displayStatus: 'Failed', statusType: 'error' };
   if (isAgentPaused) return { displayStatus: 'Approval required', statusType: 'warning' };
+  if (isApprovalDeniedOutcome(state)) {
+    if (agentKey === 'repair_planner') return { displayStatus: 'Approval Denied', statusType: 'warning' };
+    if (!isCompleted && ['code_generator', 'validator', 'security_verifier', 'pr_author'].includes(agentKey)) {
+      return { displayStatus: 'Not Run', statusType: 'skipped' };
+    }
+  }
   if (isNoRepairOutcome(state)) {
     if (agentKey === 'code_generator') return { displayStatus: 'No Repairs Selected', statusType: 'skipped' };
     if (agentKey === 'validator' && !state.validation_results?.length) return { displayStatus: 'Not Run', statusType: 'skipped' };

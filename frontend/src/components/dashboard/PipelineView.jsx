@@ -1,5 +1,5 @@
 import { CheckCircle2, CircleDashed, Loader2, AlertCircle, ShieldAlert } from 'lucide-react'
-import { AGENT_ORDER, reconstructProgress, getAgentStatus } from '../../utils/pipelineProgress'
+import { AGENT_ORDER, reconstructProgress, getAgentStatus, isApprovalDeniedOutcome } from '../../utils/pipelineProgress'
 
 const AGENT_LABELS = {
   repo_mapper: 'Repository Mapping',
@@ -130,9 +130,9 @@ export default function PipelineView({ state }) {
         <div className="mt-8 p-6 bg-[#F59E0B]/10 border border-[#F59E0B]/20 rounded-xl flex items-start gap-4 text-status-warning">
           <ShieldAlert className="w-6 h-6 shrink-0 mt-0.5" />
           <div>
-            <h3 className="font-semibold text-lg mb-1">Pipeline Review Required</h3>
+            <h3 className="font-semibold text-lg mb-1">{isApprovalDeniedOutcome(state) ? "Approval Denied" : "Pipeline Review Required"}</h3>
             <p className="opacity-90 whitespace-pre-wrap font-mono text-sm">
-              {state.pr_error || 'Review unresolved findings, validation evidence, and any draft pull request before merging changes.'}
+              {isApprovalDeniedOutcome(state) ? 'Remediation stopped because approval was denied. No further changes or publication will be attempted automatically.' : state.pr_error || 'Review unresolved findings, validation evidence, and any draft pull request before merging changes.'}
             </p>
           </div>
         </div>

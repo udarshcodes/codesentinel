@@ -178,3 +178,22 @@ describe('no automatic repairs selected', () => {
     expect(getAgentStatus('bug_investigator', {...state, uninvestigated_findings: [{}]}, done).statusType).toBe('warning');
   });
 });
+
+describe('terminal approval rejection', () => {
+  const denied = { status: 'NEEDS_REVIEW', approval_decision: 'rejected',
+    awaiting_approval: false, completed_nodes: ['repair_planner'], patches: [] };
+  it('shows the decision and marks unexecuted downstream stages Not Run', () => {
+    expect(getAgentStatus('repair_planner', denied, { isCompleted: true }).displayStatus).toBe('Approval Denied');
+    for (const agent of ['code_generator', 'validator', 'security_verifier', 'pr_author']) {
+      expect(getAgentStatus(agent, denied, {}).displayStatus).toBe('Not Run');
+    }
+  });
+  it('does not erase earlier completed validation evidence', () => {
+    expect(getAgentStatus('validator', { ...denied, validation_results: [{ passed: true, tests_executed: true }] },
+      { isCompleted: true }).displayStatus).toBe('Verified');
+  });
+  it('does not label a non-terminal or unrelated review as denied', () => {
+    expect(getAgentStatus('code_generator', { ...denied, status: 'RUNNING' }, {}).displayStatus).toBe('Waiting');
+    expect(getAgentStatus('code_generator', { status: 'NEEDS_REVIEW', approval_decision: 'approved' }, {}).displayStatus).toBe('Waiting');
+  });
+});
