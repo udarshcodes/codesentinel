@@ -533,11 +533,10 @@ async def frontend_view_state(request: Request, task_id: str):
     # Scrub credential material using public serializer
     job = JobManager.to_public_dict(job)
     
-    # Return last sequence for SSE hydration
-    job["last_sequence"] = JobManager.get_latest_sequence(task_id)
-
-    # Hydrate agents from event history
+    # get_job reads state and its replay cursor in one SQL snapshot. Never
+    # advance the cursor past the state returned to the browser.
     events = JobManager.get_events(task_id)
+    events = [evt for evt in events if evt["sequence"] <= job["last_sequence"]]
     agents = []
     for evt in events:
         if evt.get("event") == "agent_complete":
@@ -912,6 +911,13 @@ async def retry_pr_creation(request: Request, task_id: str, background_tasks: Ba
             (json.dumps(p_state), datetime.now(timezone.utc).isoformat(), task_id, status))
         if cursor.rowcount != 1:
             raise HTTPException(409, "Job was already reopened.")
+        # Persist the reopening in the same transaction so replay cannot
+        # mistake the previous terminal event for the new attempt's outcome.
+        cursor.execute("SELECT COALESCE(MAX(sequence), 0) + 1 FROM job_events WHERE task_id = ?", (task_id,))
+        retry_sequence = cursor.fetchone()[0]
+        cursor.execute(
+            "INSERT INTO job_events (task_id, sequence, status, event_name, data, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+            (task_id, retry_sequence, "WAITING_FOR_DISPATCH", "status_update", "{}", datetime.now(timezone.utc).isoformat()))
         conn.commit()
     except HTTPException:
         conn.rollback()
