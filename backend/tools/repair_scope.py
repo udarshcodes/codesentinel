@@ -71,6 +71,32 @@ def repair_scope_guard(state, path):
     return check
 
 
+def _manifest_contract_changed(path, before, after):
+    """Dependency updates must not change executable or test configuration."""
+    import json
+    import tomllib
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    try:
+        if name == "package.json":
+            def config(text):
+                data = json.loads(text)
+                return {k: v for k, v in data.items() if k not in
+                        {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"}}
+        elif name == "pyproject.toml":
+            def config(text):
+                data = tomllib.loads(text)
+                project = data.get("project", {})
+                for key in ("dependencies", "optional-dependencies"):
+                    project.pop(key, None)
+                data.pop("dependency-groups", None)
+                return data
+        else:
+            return False
+        return config(before) != config(after)
+    except (ValueError, TypeError, AttributeError):
+        return True
+
+
 def apply_scoped_patch(apply_patch, state, patch_text, repo, path, issue_id=None):
     """Enforce the same boundary during generation and trusted replay."""
     if issue_id is not None:
@@ -82,7 +108,28 @@ def apply_scoped_patch(apply_patch, state, patch_text, repo, path, issue_id=None
                 (plan.get("risk_level") == "high-risk" and plan.get("status") != "approved"))
                for plan in state.get("repair_plan", [])):
             return {"success": False, "stderr": "Repair requires approval: this patch is not authorized."}
+    from tools.test_evidence import is_test_file, protected_inline_tests_changed
+    if is_test_file(path):
+        return {"success": False, "stderr": "Test files are immutable repair contracts."}
     guard = repair_scope_guard(state, path)
+    if path.endswith(".rs"):
+        protected_source = guard
+
+        def protect_inline(before, after):
+            if protected_inline_tests_changed(path, before, after):
+                return "Inline Rust tests are immutable repair contracts."
+            return protected_source(before, after) if protected_source else None
+
+        guard = protect_inline
+    if path.replace("\\", "/").rsplit("/", 1)[-1] in {"package.json", "pyproject.toml"}:
+        previous_manifest_guard = guard
+
+        def protect_manifest(before, after):
+            if _manifest_contract_changed(path, before, after):
+                return "Manifest repair cannot change executable or test configuration."
+            return previous_manifest_guard(before, after) if previous_manifest_guard else None
+
+        guard = protect_manifest
     from tools.role_policy import role_policy_guard
     role_guard = role_policy_guard(state, path, issue_id, repo)
     if role_guard is not None:
