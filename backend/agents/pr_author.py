@@ -11,7 +11,8 @@ from tools.verification_report import describe_post_repair_reviews, describe_rej
 
 async def agent_pr_author(state: PipelineState):
     result = await _publish(state)
-    return {"pr_retry_requested": False, "pr_retry_safe": False, **result}
+    return {"pr_retry_requested": False, "pr_retry_safe": False, "pr_retry_in_progress": False,
+            "pr_publication_started": False, "pr_publication_id": state.get("pr_publication_id"), **result}
 
 
 async def _publish(state: PipelineState):
@@ -226,6 +227,25 @@ async def _publish(state: PipelineState):
                     "confidence_score": _calculate_confidence(state, security_verified),
                     "pr_error": "Worker lease lost! Cannot push PR.",
                 }
+
+            if state.get("publication_checkpoint_required") is True:
+                from tools.auth import authenticated_post
+                task_id = state.get("task_id")
+                try:
+                    reservation = await authenticated_post(
+                        f"/api/v1/job/{task_id}/begin-publication", {})
+                    if reservation.status_code != 200:
+                        raise RuntimeError("Publication reservation was not granted.")
+                    publication_id = reservation.json().get("publication_id")
+                    if not isinstance(publication_id, str) or not publication_id:
+                        raise RuntimeError("Publication reservation lacks an ID.")
+                    state["pr_publication_id"] = publication_id
+                except Exception:
+                    shutil.rmtree(trusted_workspace, ignore_errors=True)
+                    # The request may have committed even if its response was
+                    # lost; never continue to an external side effect.
+                    return {"pr_url": "", "pr_error": "Publication reservation not confirmed; review required.",
+                            "confidence_score": _calculate_confidence(state, security_verified)}
 
             has_changes = commit_and_push(
                 local_path=trusted_workspace,
