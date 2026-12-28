@@ -7,6 +7,9 @@ import uuid
 from typing import Dict, Any
 from tools.subprocess_runner import run_isolated_subprocess
 
+# Independent cleanup budget: a stalled Docker daemon must not pin a worker.
+_CLEANUP_TIMEOUT_SECONDS = 5
+
 _project_dependencies = {}
 _node_dependencies = {}
 _project_runtimes = {}
@@ -288,6 +291,7 @@ def run_sandboxed_subprocess(
     
     stdout_truncated = False
     stderr_truncated = False
+    stream_errors = []
 
     def stream_reader(pipe, buf, is_stdout):
         nonlocal stdout_truncated, stderr_truncated
@@ -311,11 +315,15 @@ def run_sandboxed_subprocess(
                     else:
                         stderr_truncated = True
         except Exception:
-            pass
+            stream_errors.append("stdout" if is_stdout else "stderr")
+        finally:
+            pipe.close()
 
     status = "ERROR"
     returncode = -2
     container_cleaned = False
+    proc = None
+    readers = []
     
     try:
         if node_modules:
@@ -345,11 +353,12 @@ def run_sandboxed_subprocess(
             **kwargs
         )
         
-        t_out = threading.Thread(target=stream_reader, args=(proc.stdout, stdout_buf, True))
-        t_err = threading.Thread(target=stream_reader, args=(proc.stderr, stderr_buf, False))
-        
-        t_out.start()
-        t_err.start()
+        t_out = threading.Thread(target=stream_reader, args=(proc.stdout, stdout_buf, True), daemon=True)
+        t_err = threading.Thread(target=stream_reader, args=(proc.stderr, stderr_buf, False), daemon=True)
+
+        for reader in (t_out, t_err):
+            reader.start()
+            readers.append(reader)
         
         try:
             returncode = proc.wait(timeout=timeout)
@@ -366,28 +375,29 @@ def run_sandboxed_subprocess(
                     proc.wait(timeout=1)
             except Exception:
                 pass
-            
-        t_out.join(timeout=1.0)
-        t_err.join(timeout=1.0)
-        
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
-        
+
     except Exception as e:
         status = "ERROR"
         stderr_buf.extend(str(e).encode('utf-8'))
         returncode = -2
     finally:
         import time
+        # Reap the CLI even when stream setup or waiting raised unexpectedly.
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         for attempt in range(2):
             try:
                 cleanup_res = subprocess.run(
                     ["docker", "rm", "-f", container_name],
                     capture_output=True,
                     text=True,
-                    check=False
+                    check=False,
+                    timeout=_CLEANUP_TIMEOUT_SECONDS,
+                    env=safe_env,
                 )
                 if cleanup_res.returncode == 0:
                     container_cleaned = True
@@ -410,10 +420,34 @@ def run_sandboxed_subprocess(
             except OSError:
                 pass
 
+    # Drain after removal: a live container can hold the CLI pipes open.
+    # Only the reader owns its pipe; closing it from this thread can block
+    # indefinitely on a buffered read lock. Never wait without a deadline.
+    for reader in readers:
+        reader.join(timeout=1.0)
+    cli_reaped = proc is not None and proc.poll() is not None
+    lifecycle_errors = []
+    if not container_cleaned:
+        lifecycle_errors.append("Sandbox container cleanup could not be verified.")
+    if proc is not None and not cli_reaped:
+        lifecycle_errors.append("Docker CLI could not be reaped.")
+    if any(reader.is_alive() for reader in readers):
+        lifecycle_errors.append("Sandbox output streams did not close.")
+    if stream_errors:
+        lifecycle_errors.append("Sandbox output could not be read completely.")
     # Docker reports container startup failures as exit 125; these are not
     # failing assertions and must never be used as functional repair evidence.
     if returncode == 125:
         status = "UNAVAILABLE"
+    if lifecycle_errors:
+        status = "ERROR"
+        returncode = -2
+        # Include the failure reason even if normal stderr filled its budget.
+        diagnostic = ("\n" + " ".join(lifecycle_errors)).encode("utf-8")
+        if len(stderr_buf) + len(diagnostic) > max_output_bytes:
+            stderr_truncated = True
+        stderr_buf[:] = (stderr_buf[:max(0, max_output_bytes - len(diagnostic))]
+                         + diagnostic)[:max_output_bytes]
 
     return {
         "status": status,
@@ -425,5 +459,6 @@ def run_sandboxed_subprocess(
         "returncode": returncode,
         "container_cleaned": container_cleaned,
         "container_name": container_name,
-        "docker_cli_reaped": proc.poll() is not None if 'proc' in locals() else False
+        "docker_cli_reaped": cli_reaped,
+        **({"error": " ".join(lifecycle_errors)} if lifecycle_errors else {}),
     }
