@@ -128,6 +128,21 @@ def create_trusted_pr_workspace(repo_url: str, token: str, commit_sha: str = "")
 
 
 
+def resolve_pr_base(source_repo, analyzed_sha: str) -> str:
+    """Resolve a live branch at the analyzed commit; never guess main/master."""
+    if not analyzed_sha:
+        raise ValueError("No analyzed commit available; refusing to publish a pull request.")
+    default = source_repo.default_branch
+    if default and source_repo.get_branch(default).commit.sha == analyzed_sha:
+        return default
+    matches = {branch.name for branch in source_repo.get_branches()
+               if branch.commit.sha == analyzed_sha}
+    if len(matches) != 1:
+        raise ValueError("Analyzed commit does not identify a unique live branch; "
+                         "rescan the intended branch before publishing a pull request.")
+    return matches.pop()
+
+
 def prepare_repo_for_push(repo_url: str, local_path: str, token: str) -> dict:
     """Forks repo if needed, checks out branch."""
     g = Github(token)
@@ -135,6 +150,13 @@ def prepare_repo_for_push(repo_url: str, local_path: str, token: str) -> dict:
     repo_name = f"{parts[0]}/{parts[1].removesuffix('.git')}"
 
     source_repo = g.get_repo(repo_name)
+    from tools.subprocess_runner import get_safe_env
+    safe_env = get_safe_env(keep_github_token=False)
+    analyzed_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=local_path, check=True,
+        timeout=10, env=safe_env, capture_output=True, text=True,
+    ).stdout.strip()
+    base_branch = resolve_pr_base(source_repo, analyzed_sha)
     user = g.get_user()
     is_owner = source_repo.owner.login == user.login
 
@@ -147,9 +169,6 @@ def prepare_repo_for_push(repo_url: str, local_path: str, token: str) -> dict:
 
     branch_name = f"agent/fix-{int(datetime.now().timestamp())}"
 
-    from tools.subprocess_runner import get_safe_env
-    safe_env = get_safe_env(keep_github_token=False)
-    
     # Configure git and checkout branch
     subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", "checkout", "-b", branch_name], cwd=local_path, check=True, timeout=30, env=safe_env
@@ -192,6 +211,8 @@ def prepare_repo_for_push(repo_url: str, local_path: str, token: str) -> dict:
         "branch_name": branch_name,
         "repo_name": repo_name,
         "user_login": user.login,
+        "base_branch": base_branch,
+        "base_sha": analyzed_sha,
     }
 
 
@@ -308,21 +329,20 @@ def open_pull_request(
     is_owner: bool,
     user_login: str,
     is_draft: bool = False,
+    *,
+    base_branch: str,
+    base_sha: str,
 ) -> str:
     g = Github(token)
     try:
         source_repo = g.get_repo(repo_name)
-        base = "main"
-        try:
-            source_repo.get_branch("main")
-        except Exception as e:
-            print(f"Warning: Branch 'main' not found, falling back to 'master'. Error: {e}")
-            base = "master"
+        if not base_branch or not base_sha or source_repo.get_branch(base_branch).commit.sha != base_sha:
+            raise ValueError("PR base branch moved since analysis; rescan before publishing.")
 
         head_ref = branch_name if is_owner else f"{user_login}:{branch_name}"
 
         pr = source_repo.create_pull(
-            title=title, body=body, head=head_ref, base=base, draft=is_draft
+            title=title, body=body, head=head_ref, base=base_branch, draft=is_draft
         )
         return pr.html_url
     except Exception as e:
