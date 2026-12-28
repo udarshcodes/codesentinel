@@ -42,6 +42,15 @@ async def agent_pr_author(state: PipelineState):
             "confidence_score": _calculate_confidence(state, security_verified),
         }
 
+    # A serialized or resumed state is not permission to rewrite a test.
+    from tools.test_evidence import is_test_file
+    if any(patch.get("applied") and is_test_file(str(patch.get("file") or "")) for patch in patches):
+        return {
+            "pr_url": "",
+            "pr_error": "Publication blocked: test files are immutable repair contracts.",
+            "confidence_score": _calculate_confidence(state, security_verified),
+        }
+
     # Determine state: was validation or security failed?
     latest = state.get("validation_results", [])[-1] if state.get("validation_results") else {}
     validation_failed = latest.get("passed") is not True or latest.get("tests_executed") is False or latest.get("build_failed", False) or latest.get("suite_failed", False)
@@ -144,12 +153,20 @@ async def agent_pr_author(state: PipelineState):
             res_diff = run_isolated_subprocess(["git", "diff", "--name-only"], cwd=trusted_workspace)
             res_staged = run_isolated_subprocess(["git", "diff", "--staged", "--name-only"], cwd=trusted_workspace)
             
+            # A partial/failed listing is not evidence of a clean diff.
+            if any(result.get("status") != "SUCCESS" or result.get("stdout_truncated")
+                   for result in (res_diff, res_staged)):
+                shutil.rmtree(trusted_workspace, ignore_errors=True)
+                return {
+                    "pr_url": "",
+                    "pr_error": "Git diff integrity check failed: complete staged and unstaged evidence is required.",
+                    "confidence_score": _calculate_confidence(state, security_verified),
+                }
+
             all_modified = set()
-            if res_diff["status"] == "SUCCESS" and res_diff["stdout"]:
-                all_modified.update(res_diff["stdout"].strip().splitlines())
-            if res_staged["status"] == "SUCCESS" and res_staged["stdout"]:
-                all_modified.update(res_staged["stdout"].strip().splitlines())
-                
+            for result in (res_diff, res_staged):
+                all_modified.update(result.get("stdout", "").strip().splitlines())
+
             unexpected_files = [f for f in all_modified if f not in files_to_commit]
             if unexpected_files:
                 shutil.rmtree(trusted_workspace, ignore_errors=True)
@@ -205,7 +222,7 @@ async def agent_pr_author(state: PipelineState):
                 message=title,
                 push_repo_url=github_data["push_repo_url"],
                 token=GITHUB_TOKEN,
-                files=files_to_commit,
+                files=material_files,
             )
             
             # Clean up trusted workspace
