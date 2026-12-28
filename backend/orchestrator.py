@@ -141,6 +141,8 @@ workflow.add_node("pr_author", agent_pr_author)
 
 def get_entry_node(state: PipelineState) -> str:
     """Determine the correct starting node for a newly spun-up worker."""
+    if state.get("pr_publication_started") is True:
+        raise RuntimeError("Interrupted publication requires remote review; automatic replay blocked.")
     last_node = state.get("last_completed_node")
     if not last_node:
         return "repo_mapper"
