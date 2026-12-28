@@ -82,6 +82,34 @@ async def agent_validator(state: PipelineState):
 
     all_passed = True
     logs_list = []
+    dependency_evidence = []
+    python_status = dependencies["status"]
+    if python_status == "ready":
+        logs_list.append("[PASSED] Python dependency preparation - wheel resolution and offline installation succeeded (prepared environment may be reused)")
+    elif python_status == "image_ready":
+        logs_list.append("[PASSED] Python dependency preparation - installed image versions satisfy direct requirements; no new resolver/install executed")
+    # A parsed TOML file is not evidence that uv accepts the final lock.
+    # Independently check every changed uv-backed manifest before builds/tests.
+    from tools.uv_lock_repair import verify_uv_lock
+    applied_paths = {p.get("file", "").replace("\\", "/") for p in patches if p.get("applied", True)}
+    uv_manifests = {
+        path if os.path.basename(path) == "pyproject.toml" else
+        os.path.join(os.path.dirname(path), "pyproject.toml").replace(os.sep, "/")
+        for path in applied_paths if os.path.basename(path) in ("pyproject.toml", "uv.lock")
+        and (os.path.basename(path) == "uv.lock" or
+             safe_path_exists(repo_local_path, os.path.join(os.path.dirname(path), "uv.lock")))
+    }
+    for manifest in sorted(uv_manifests):
+        evidence = verify_uv_lock(repo_local_path, manifest)
+        dependency_evidence.append({"manifest": manifest, **evidence})
+        logs_list.append(f"[{'PASSED' if evidence['status'] == 'ready' else 'FAILED'}] {manifest} - uv lock verification: "
+                         + json.dumps(evidence, sort_keys=True))
+        if evidence["status"] != "ready":
+            result = {"passed": False, "infrastructure_error": True, "suite_failed": True,
+                      "build_failed": False, "files_passed": 0, "files_validated": 0,
+                      "failed_issue_ids": [], "tests_executed": False,
+                      "dependency_evidence": dependency_evidence, "logs": "\n".join(logs_list)}
+            return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence()}
     failed_issue_ids = []
     rejected_issue_ids = []
     rejected_repairs = False
@@ -293,9 +321,16 @@ async def agent_validator(state: PipelineState):
                 result = {"passed": False, "infrastructure_error": not repair_conflict, "suite_failed": True,
                           "build_failed": False, "files_passed": len(passed_files), "files_validated": len({p.get("file") for p in latest_attempts.values() if p.get("file")}),
                           "failed_issue_ids": [p.get("patch_id") for p in changed_manifests] if repair_conflict else [], "tests_executed": False,
-                          "logs": "Node dependency preparation failed. A synchronized npm lockfile with supported registry packages is required.\n" +
+                          "dependency_evidence": dependency_evidence,
+                          "logs": "\n".join(logs_list) + "\nNode dependency preparation failed. A synchronized npm lockfile with supported registry packages is required.\n" +
                                   (res.get("stdout", "") + "\n" + res.get("stderr", ""))[-6000:]}
                 return {"validation_results": list(validation_results) + [result], **invalidated_security_evidence()}
+
+            if prepared.get("evidence"):
+                relative = os.path.relpath(pkg_path, repo_local_path).replace(os.sep, "/")
+                evidence = prepared["evidence"]
+                dependency_evidence.append({"manifest": relative, "status": "ready", **evidence})
+                logs_list.append(f"[PASSED] {relative} - locked npm installation: " + json.dumps(evidence, sort_keys=True))
 
             project_built = False
             project_checks_passed = True
@@ -582,6 +617,7 @@ async def agent_validator(state: PipelineState):
             "suite_failed": suite_failed,
             "tests_executed": any(suite["status"] == "SUCCESS" and not suite["name"].startswith("TypeScript build (") for suite in test_suites) and not suite_failed,
             "test_suites": test_suites,
+            "dependency_evidence": dependency_evidence,
             "retryable_failures": bool(failed_issue_ids),
             "issue_description": issue_desc,
         }
