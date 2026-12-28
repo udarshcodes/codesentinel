@@ -142,3 +142,38 @@ describe('usePipeline Historical Agent Hydration', () => {
     expect(payload.completed_nodes).toEqual(['repo_mapper']);
   });
 });
+
+it('rehydrates and reconnects a terminal task only for its own publication retry', async () => {
+  const dispatch = vi.fn();
+  const state = { status: 'NEEDS_REVIEW' };
+  global.fetch = vi.fn()
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({
+      task_id: 'retry-task', status: 'NEEDS_REVIEW', pipeline_state: { pr_retry_safe: true }
+    }) })
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({
+      task_id: 'retry-task', status: 'DISPATCHING', pipeline_state: { pr_retry_safe: false }
+    }) })
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ capability: 'mock-cap' }) });
+  global.EventSource = vi.fn().mockImplementation(function() {
+    return { addEventListener: vi.fn(), close: vi.fn() };
+  });
+  const wrapper = ({ children }) => (
+    <PipelineContext.Provider value={{ state, dispatch }}>{children}</PipelineContext.Provider>
+  );
+  const { unmount } = renderHook(() => usePipeline('retry-task'), { wrapper });
+  await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+  expect(global.EventSource).not.toHaveBeenCalled();
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('codesentinel:publication-retry', { detail: { taskId: 'other' } }));
+  });
+  expect(global.fetch).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('codesentinel:publication-retry', { detail: { taskId: 'retry-task' } }));
+    await new Promise(r => setTimeout(r, 20));
+  });
+  expect(global.fetch).toHaveBeenCalledTimes(3);
+  expect(global.EventSource).toHaveBeenCalledTimes(1);
+  expect(dispatch.mock.calls.some(([action]) => action.type === 'HYDRATE_STATE' &&
+    action.payload.status === 'DISPATCHING' && action.payload.pr_retry_safe === false)).toBe(true);
+  unmount();
+});

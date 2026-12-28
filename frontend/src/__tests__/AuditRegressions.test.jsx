@@ -29,7 +29,7 @@ describe('audit regressions', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal('fetch', fetchMock);
     const { rerender } = render(<PRSummary state={null} />);
-    rerender(<PRSummary state={{ task_id: 'task-a', status: 'FAILED', pr_error: 'Push failed', confidence: 85, patches: [{file: 'app.py', applied: true}] }} />);
+    rerender(<PRSummary state={{ task_id: 'task-a', status: 'FAILED', pr_error: 'GitHub preflight failed', pr_retry_safe: true, confidence: 85, patches: [{file: 'app.py', applied: true}] }} />);
     expect(screen.getByText('85.0', { exact: false })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Retry Pull Request Creation' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/job/task-a/retry-pr', {
@@ -350,4 +350,11 @@ it('shows explicit approval denial and no pending downstream stages or retry act
   expect(screen.getAllByText('Not Run').length).toBe(6);
   expect(screen.queryByText('Waiting')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Retry Pull Request Creation' })).toBeNull();
+});
+
+
+it('does not offer automatic publication retry after an ambiguous push failure', () => {
+  render(<PRSummary state={{status:'NEEDS_REVIEW', pr_error:'GitHub connection lost after push', pr_retry_safe:false, patches:[{file:'app.py', applied:true}]}} />);
+  expect(screen.queryByRole('button', {name:'Retry Pull Request Creation'})).toBeNull();
+  expect(screen.getByText(/publication safety could not be established/)).toBeTruthy();
 });

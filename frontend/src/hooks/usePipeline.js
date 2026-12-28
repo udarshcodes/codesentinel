@@ -45,6 +45,7 @@ export function usePipeline(taskId) {
             confidence: stateData.confidence_score ?? stateData.pipeline_state?.confidence_score,
             pr_url: stateData.pipeline_state?.pr_url,
             pr_error: stateData.pipeline_state?.pr_error,
+            pr_retry_safe: stateData.pipeline_state?.pr_retry_safe === true,
             findings: stateData.pipeline_state?.findings || [],
             dependency_findings: stateData.pipeline_state?.dependency_findings || [],
             static_findings: stateData.pipeline_state?.static_findings || [],
@@ -399,9 +400,20 @@ export function usePipeline(taskId) {
       };
     };
 
+    const reconnectAfterPublicationRetry = (event) => {
+      if (event.detail?.taskId !== taskId || !isMounted) return;
+      eventSourceRef.current?.close();
+      if (retryTimeoutRef.current) clearTimeout(retryTimeoutRef.current);
+      if (pollingTimerRef.current) clearInterval(pollingTimerRef.current);
+      pollingTimerRef.current = null;
+      retryCountRef.current = 0;
+      hydrateAndConnect();
+    };
+    window.addEventListener('codesentinel:publication-retry', reconnectAfterPublicationRetry);
     hydrateAndConnect();
 
     return () => {
+      window.removeEventListener('codesentinel:publication-retry', reconnectAfterPublicationRetry);
       isMounted = false;
       if (eventSourceRef.current) {
         eventSourceRef.current.close();

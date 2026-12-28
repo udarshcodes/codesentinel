@@ -108,7 +108,7 @@ export default function PRSummary({ state }) {
       if (!res.ok) {
         throw new Error('Failed to retry PR creation');
       }
-      // state will be updated by SSE automatically
+      window.dispatchEvent(new CustomEvent("codesentinel:publication-retry", { detail: { taskId: task_id } }));
     } catch (err) {
       setRetryError(err.message);
       setIsRetrying(false);
@@ -318,8 +318,11 @@ export default function PRSummary({ state }) {
               </div>
             )}
             
+            {pr_error && !pr_url && !publicationNotNeeded && patchesApplied > 0 && !requiresNewAnalysis && state.pr_retry_safe !== true && (
+              <p className="text-sm text-muted-foreground">Automatic retry is unavailable because publication safety could not be established. Review the remote repository before retrying.</p>
+            )}
             {requiresNewAnalysis && <p className="text-sm text-muted-foreground">This saved run has invalid patch history. Use Back to Home to start a new analysis; retrying publication cannot reconstruct these changes.</p>}
-            {pr_error && !publicationNotNeeded && patchesApplied > 0 && !requiresNewAnalysis && (
+            {pr_error && !pr_url && state.pr_retry_safe === true && !publicationNotNeeded && patchesApplied > 0 && !requiresNewAnalysis && (
               <div className="mt-4 flex flex-col gap-2">
                 <button
                   onClick={handleRetryPR}

@@ -178,6 +178,8 @@ def get_entry_node(state: PipelineState) -> str:
     if last_node == "security_verifier":
         return orchestrator.route_after_security(state)
     if last_node == "pr_author":
+        if state.get("pr_retry_requested") is True and not state.get("pr_url"):
+            return "pr_author"
         # Cannot resume if already finished
         raise RuntimeError("Cannot resume a pipeline that finished pr_author.")
         
