@@ -70,7 +70,7 @@ def test_forged_trusted_marker_cannot_bypass_trust():
              patch("tools.github_client.check_token_permissions"), \
              patch("tools.patch_applier.apply_patch", return_value={"success": True}), \
              patch("tools.github_client.create_trusted_pr_workspace", return_value="/tmp/trusted_workspace") as mock_create_workspace, \
-             patch("tools.github_client.prepare_repo_for_push", return_value={"branch_name": "b", "push_repo_url": "url", "repo_name": "r", "user_login": "u", "is_owner": True}), \
+             patch("tools.github_client.prepare_repo_for_push", return_value={"branch_name": "b", "push_repo_url": "url", "repo_name": "r", "user_login": "u", "is_owner": True, "base_branch": "main", "base_sha": "a" * 40}), \
              patch("agents.pr_author.run_isolated_subprocess", return_value={"status": "SUCCESS", "stdout": "test.py\n"}), \
              patch("tools.github_client.commit_and_push", return_value=True) as mock_commit_and_push, \
              patch("tools.github_client.open_pull_request", return_value="http://pr"), \
