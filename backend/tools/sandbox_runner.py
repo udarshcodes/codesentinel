@@ -8,7 +8,7 @@ from typing import Dict, Any
 from tools.subprocess_runner import run_isolated_subprocess
 
 # Independent cleanup budget: a stalled Docker daemon must not pin a worker.
-_CLEANUP_TIMEOUT_SECONDS = 5
+_CLEANUP_TIMEOUT_SECONDS = 20
 
 _project_dependencies = {}
 _node_dependencies = {}
@@ -212,6 +212,9 @@ def run_sandboxed_subprocess(
         "docker", "run", "--rm",
         "--name", container_name,
         "--label", "codesentinel.sandbox=true",
+        # Attached stdout/stderr are already captured with byte limits below.
+        # Do not let untrusted output fill Docker's persistent log storage.
+        "--log-driver=none",
         "--memory", f"{max_memory_mb}m",
         "--pids-limit", "100",
         "--user", user_arg,
@@ -322,6 +325,7 @@ def run_sandboxed_subprocess(
     status = "ERROR"
     returncode = -2
     container_cleaned = False
+    cleanup_failures = []
     proc = None
     readers = []
     
@@ -405,14 +409,18 @@ def run_sandboxed_subprocess(
                 elif "No such container" in cleanup_res.stderr or "No such container" in cleanup_res.stdout:
                     container_cleaned = True
                     break
-            except Exception:
-                pass
-            
+                cleanup_failures.append(f"Docker removal exited {cleanup_res.returncode}")
+            except subprocess.TimeoutExpired:
+                cleanup_failures.append("Docker removal timed out")
+            except Exception as exc:
+                cleanup_failures.append(f"Docker removal raised {type(exc).__name__}")
+
             if attempt == 0:
                 time.sleep(0.5)
         
         if not container_cleaned:
-            print(f"WARNING: Failed to cleanup sandbox container {container_name}")
+            print(f"WARNING: Failed to cleanup sandbox container {container_name}: "
+                  + "; ".join(cleanup_failures))
         elif created_mountpoint is not None:
             try:
                 if os.path.samestat(os.lstat(mountpoint), created_mountpoint):
