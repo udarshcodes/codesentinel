@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import ConfidenceScore from './ConfidenceScore'
 import { hasManualSecurityReview, requiresManualReview, postRepairReviewIds } from '../../utils/findingStatus'
-import { isNoRepairOutcome } from '../../utils/pipelineProgress'
+import { isNoRepairOutcome, isApprovalDeniedOutcome } from '../../utils/pipelineProgress'
 import { credentialStore } from '../../services/credentialStore'
 import { CheckCircle2, XCircle, GitPullRequest, AlertTriangle, ShieldCheck, Beaker, RefreshCw } from 'lucide-react'
 
@@ -44,7 +44,8 @@ export default function PRSummary({ state }) {
   const needsReview = status === 'NEEDS_REVIEW' || !allTestsPassed || !securityVerified || state.scanners_failed === true || uninvestigated.length > 0 || unaccounted > 0 || unplanned.length > 0 || manualBlockers.length > 0 || deferred.size > 0 || fallback.size > 0;
   const noAutomaticChanges = isNoRepairOutcome(state);
   const noPublishableChanges = !pr_url && /^No valid code changes/i.test(pr_error || '');
-  const publicationNotNeeded = noAutomaticChanges || noPublishableChanges;
+  const approvalDenied = isApprovalDeniedOutcome(state);
+  const publicationNotNeeded = noAutomaticChanges || noPublishableChanges || approvalDenied;
 
   let title = "Analysis Complete";
   let description = "CodeSentinel has finished the analysis and remediation pipeline.";
@@ -57,6 +58,11 @@ export default function PRSummary({ state }) {
     description = pipeline_error || "The pipeline encountered a fatal error and halted.";
     isError = true;
     Icon = XCircle;
+  } else if (approvalDenied) {
+    title = "Approval Denied — Remediation Stopped";
+    description = "The requested approval was denied. No further patches or pull request publication will be attempted automatically. Earlier evidence, if any, is retained for review.";
+    isWarning = true;
+    Icon = AlertTriangle;
   } else if (noAutomaticChanges) {
     title = "Analysis complete — no automatic changes";
     description = pr_error;

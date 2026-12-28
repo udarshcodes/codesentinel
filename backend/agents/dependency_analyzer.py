@@ -304,6 +304,10 @@ async def agent_dependency_analyzer(state: PipelineState):
             print(f"Warning: Silent exception caught: {e}")
         return latest != current
 
+    # An ambiguous Maven registry version must not become an upgrade candidate.
+    from tools.maven_versions import maven_release_comparison
+    ambiguous_maven = []
+
     # Check for outdated packages against public registries
     async def check_outdated(dep):
         if dep["version"] in ("unknown", "latest", "*", ""):
@@ -336,8 +340,12 @@ async def agent_dependency_analyzer(state: PipelineState):
                             docs = res.json().get("response", {}).get("docs", [])
                             if docs:
                                 latest = docs[0].get("latestVersion")
-                                if latest and is_outdated(dep["version"], latest):
-                                    return latest
+                                if latest:
+                                    comparison = maven_release_comparison(dep["version"], latest)
+                                    if comparison is True:
+                                        return latest
+                                    if comparison is None:
+                                        ambiguous_maven.append(dep["name"])
                 elif dep["ecosystem"] == "Go":
                     res = await client.get(
                         f"https://proxy.golang.org/{dep['name']}/@latest", timeout=5
@@ -522,6 +530,9 @@ async def agent_dependency_analyzer(state: PipelineState):
     notes = [f"Dependency coverage: {len(dependencies) - unknown_count} of {len(dependencies)} discovered dependency declarations had concrete versions checked by OSV."]
     if unknown_count:
         notes.append(f"{unknown_count} dependency declaration(s) lacked concrete versions; their vulnerability status is unknown.")
+    if ambiguous_maven:
+        notes.append("Maven latest-version comparison unavailable for incompatible or ambiguous version schemes: "
+                     + ", ".join(sorted(set(ambiguous_maven))) + ". Vulnerability checks are independent of this advisory.")
     result = {"dependency_findings": findings, "osv_failed": osv_failed, "dependency_scan_notes": notes}
     if state.get("_collect_scan_coverage") is True:
         result["clean_dependency_pins"] = [
