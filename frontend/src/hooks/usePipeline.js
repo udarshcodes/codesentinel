@@ -20,7 +20,9 @@ export function usePipeline(taskId) {
     if (!taskId) return;
 
     let isMounted = true;
-
+    // Sequence IDs are task-local, not global across batch selections.
+    lastProcessedSequence.current = null;
+    retryCountRef.current = 0;
 
     const fetchState = async (apiUrl, headers) => {
       try {
@@ -29,7 +31,12 @@ export function usePipeline(taskId) {
         });
         if (stateRes && stateRes.ok) {
           const stateData = await stateRes.json();
+          if (!isMounted) return { ok: false, status: 0 };
           if (stateData.last_sequence !== undefined && stateData.last_sequence >= 0) {
+            if (lastProcessedSequence.current !== null &&
+                stateData.last_sequence < lastProcessedSequence.current) {
+              return { ok: true, status: stateRes.status, terminalStatus: stateRef.current?.status };
+            }
             lastProcessedSequence.current = stateData.last_sequence;
           }
           const tStatus = stateData.status || stateData.pipeline_state?.status || 'QUEUED';
@@ -133,6 +140,7 @@ export function usePipeline(taskId) {
         if (viewToken) headers['Authorization'] = `Bearer ${viewToken}`;
 
         const stateRes = await fetchState(apiUrl, headers);
+        if (!isMounted) return;
         if (stateRes.ok) {
           terminalStatus = stateRes.terminalStatus;
         } else {
@@ -158,9 +166,10 @@ export function usePipeline(taskId) {
           const capRes = await fetch(`${apiUrl}/api/v1/job/${encodeURIComponent(taskId)}/stream-capability`, {
             headers
           });
+          if (!isMounted) return;
           if (capRes.ok) {
             const capData = await capRes.json();
-            if (capData.capability) {
+            if (isMounted && capData.capability) {
               connectSSE(apiUrl, capData.capability);
             }
           } else {
@@ -194,6 +203,7 @@ export function usePipeline(taskId) {
       };
 
       const handleEvent = (e, callback) => {
+        if (!isMounted || eventSourceRef.current !== es) return;
         try {
           const parsed = JSON.parse(e.data);
           // 4. CREATE ONE CANONICAL EVENT SCHEMA
@@ -380,6 +390,7 @@ export function usePipeline(taskId) {
       });
 
       es.onerror = (err) => {
+        if (!isMounted || eventSourceRef.current !== es) return;
         console.error('SSE connection error:', err);
         es.close();
         if (retryCountRef.current < MAX_RETRIES) {
@@ -403,6 +414,7 @@ export function usePipeline(taskId) {
     const reconnectAfterPublicationRetry = (event) => {
       if (event.detail?.taskId !== taskId || !isMounted) return;
       eventSourceRef.current?.close();
+      eventSourceRef.current = null;
       if (retryTimeoutRef.current) clearTimeout(retryTimeoutRef.current);
       if (pollingTimerRef.current) clearInterval(pollingTimerRef.current);
       pollingTimerRef.current = null;
@@ -417,6 +429,7 @@ export function usePipeline(taskId) {
       isMounted = false;
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
+        eventSourceRef.current = null;
       }
       if (retryTimeoutRef.current) {
         clearTimeout(retryTimeoutRef.current);
