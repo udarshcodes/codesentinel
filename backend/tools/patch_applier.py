@@ -26,6 +26,66 @@ def strip_conversational_comments(text: str) -> str:
     return "\n".join(cleaned)
 
 
+_MARKERS = {"<<<SEARCH>>>", "<<<REPLACE>>>", "<<<END>>>"}
+_ORPHAN = re.compile(r"^(?:<{3,}|>{3,}|<{2,}\s*(?:SEARCH|REPLACE|END)\b.*|(?:SEARCH|REPLACE|END)\s*>{2,})$")
+
+
+def parse_patch_blocks(proposal: str):
+    """Parse line-delimited proposals completely before applying any block.
+
+    END is optional for older journal entries. Only standalone marker lines
+    are reserved; inline source operators and quoted strings are not delimiters.
+    """
+    lines = proposal.strip("\n\r").splitlines()
+    # A single complete Markdown wrapper is compatible with older proposals.
+    if lines and re.fullmatch(r"```[\w+-]*", lines[0].strip()):
+        if len(lines) < 2 or lines[-1].strip() != "```":
+            raise ValueError("Unclosed patch wrapper.")
+        lines = lines[1:-1]
+    blocks = []
+    search, replacement = [], []
+    state = "outside"
+    for line in lines:
+        marker = line.strip()
+        if marker == "<<<SEARCH>>>":
+            if state == "search":
+                raise ValueError("Malformed SEARCH/REPLACE block: missing REPLACE.")
+            if state == "replace":
+                blocks.append(("\n".join(search), "\n".join(replacement)))
+            search, replacement = [], []
+            state = "search"
+        elif marker == "<<<REPLACE>>>":
+            if state != "search":
+                raise ValueError("Malformed SEARCH/REPLACE block: unexpected REPLACE.")
+            state = "replace"
+        elif marker == "<<<END>>>":
+            if state != "replace":
+                raise ValueError("Malformed SEARCH/REPLACE block: unexpected END.")
+            blocks.append(("\n".join(search), "\n".join(replacement)))
+            state = "outside"
+        elif state == "outside":
+            if marker:
+                raise ValueError("Unexpected text outside SEARCH/REPLACE blocks.")
+        elif marker not in _MARKERS and _ORPHAN.fullmatch(marker):
+            # A SEARCH may name an existing orphan token so it can be removed.
+            # Never accept protocol residue in a replacement.
+            if state == "search" and marker in {"<<<", ">>>"}:
+                search.append(line)
+            else:
+                raise ValueError("Malformed patch delimiter: orphan marker.")
+        elif state == "search":
+            search.append(line)
+        else:
+            replacement.append(line)
+    if state == "search":
+        raise ValueError("Malformed SEARCH/REPLACE block: missing REPLACE.")
+    if state == "replace":
+        blocks.append(("\n".join(search), "\n".join(replacement)))
+    if not blocks:
+        raise ValueError("No <<<SEARCH>>> blocks found in output.")
+    return blocks
+
+
 def apply_patch(diff_content: str, repo_local_path: str, target_file: str, *, change_guard=None) -> dict:
     """
     Parses <<<SEARCH>>> and <<<REPLACE>>> blocks from diff_content and applies
@@ -57,25 +117,17 @@ def apply_patch(diff_content: str, repo_local_path: str, target_file: str, *, ch
 
         # Keep rollback data in memory; a repository-controlled .bak path may be a symlink.
 
-        # Very basic parse for <<<SEARCH>>> and <<<REPLACE>>>
-        # Split by <<<SEARCH>>>
-        blocks = diff_content.split("<<<SEARCH>>>")[1:]
-        if not blocks:
-            # Fallback for LLMs that ignored instructions and just returned code
-            # We won't apply it automatically because it's too risky.
-            return {
-                "success": False,
-                "stderr": "No <<<SEARCH>>> blocks found in output.",
-            }
+        # Parse the entire proposal before making any in-memory edits. Preserve
+        # legitimate inline operators (e.g. JavaScript >>> and shell <<<).
+        try:
+            blocks = parse_patch_blocks(diff_content)
+        except ValueError as error:
+            return {"success": False, "stderr": str(error)}
 
         modifications = 0
-        for block in blocks:
-            parts = block.split("<<<REPLACE>>>")
-            if len(parts) != 2:
-                return {"success": False, "stderr": "Malformed SEARCH/REPLACE block."}
-
-            search_str = strip_markdown(parts[0], target_file)
-            replace_str = strip_markdown(parts[1].split("<<<")[0], target_file)
+        for search, replacement in blocks:
+            search_str = strip_markdown(search, target_file)
+            replace_str = strip_markdown(replacement, target_file)
 
             replace_str = strip_conversational_comments(replace_str)
 

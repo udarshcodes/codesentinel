@@ -258,12 +258,9 @@ Current file content:
                 print(f"[CodeGenerator] Empty response for {target_file}, skipping.")
                 continue
 
-            # Clean up any markdown wrappers the LLM may have added
-            if fixed_content.startswith("```"):
-                lines = fixed_content.splitlines()
-                fixed_content = "\n".join(lines[1:])
-            if fixed_content.endswith("```"):
-                fixed_content = fixed_content[:-3].rstrip()
+            # Keep the exact proposal for diagnostics and trusted replay.
+            # The patch parser validates any complete outer wrapper itself;
+            # never silently repair an unterminated wrapper here.
 
             patch_applied = False
             if file_content and repo_local_path:
