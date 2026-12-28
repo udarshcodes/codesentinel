@@ -177,3 +177,77 @@ it('rehydrates and reconnects a terminal task only for its own publication retry
     action.payload.status === 'DISPATCHING' && action.payload.pr_retry_safe === false)).toBe(true);
   unmount();
 });
+
+it('ignores stale hydration and resets replay cursor when switching tasks', async () => {
+  const dispatch = vi.fn();
+  const state = { status: 'RUNNING' };
+  let resolveOld;
+  const oldResponse = new Promise(resolve => { resolveOld = resolve; });
+  const response = data => ({ ok: true, status: 200, json: async () => data });
+  const listeners = [];
+  global.EventSource = vi.fn().mockImplementation(function() {
+    const callbacks = {};
+    listeners.push(callbacks);
+    return { addEventListener: (name, cb) => { callbacks[name] = cb; }, close: vi.fn() };
+  });
+  global.fetch = vi.fn()
+    .mockResolvedValueOnce(response({ task_id: 'first', status: 'RUNNING', last_sequence: 10 }))
+    .mockResolvedValueOnce(response({ capability: 'first-cap' }))
+    .mockReturnValueOnce(oldResponse)
+    .mockResolvedValueOnce(response({ task_id: 'second', status: 'RUNNING', last_sequence: 1 }))
+    .mockResolvedValueOnce(response({ capability: 'second-cap' }));
+  const wrapper = ({ children }) => (
+    <PipelineContext.Provider value={{ state, dispatch }}>{children}</PipelineContext.Provider>
+  );
+  const { rerender, unmount } = renderHook(({ task }) => usePipeline(task), {
+    wrapper, initialProps: { task: 'first' }
+  });
+  await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+  await act(async () => {
+    listeners[0].agent_complete({ data: JSON.stringify({ sequence: 11, status: 'RUNNING', agent: 'repo_mapper' }) });
+  });
+  rerender({ task: 'second' });
+  await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+  await act(async () => {
+    resolveOld(response({ task_id: 'first', status: 'FAILED', last_sequence: 11 }));
+    listeners[0].status_update({ data: JSON.stringify({ sequence: 12, status: 'FAILED' }) });
+    listeners[1].status_update({ data: JSON.stringify({ sequence: 2, status: 'RUNNING' }) });
+  });
+  expect(global.EventSource.mock.calls[1][0]).toContain('last_event_id=1');
+  expect(dispatch.mock.calls.filter(([a]) => a.type === 'HYDRATE_STATE').map(([a]) => a.payload.task_id))
+    .toEqual(['first', 'second']);
+  expect(dispatch.mock.calls.some(([a]) => a.type === 'SET_STATUS' && a.payload.status === 'FAILED')).toBe(false);
+  expect(dispatch.mock.calls.some(([a]) => a.type === 'SET_STATUS' && a.payload.status === 'RUNNING')).toBe(true);
+  unmount();
+});
+
+it('does not regress the replay cursor or state when an older snapshot arrives', async () => {
+  const dispatch = vi.fn();
+  const state = { status: 'RUNNING' };
+  const response = data => ({ ok: true, status: 200, json: async () => data });
+  let resolveSnapshot;
+  const listeners = {};
+  global.EventSource = vi.fn().mockImplementation(function() {
+    return { addEventListener: (name, cb) => { listeners[name] = cb; }, close: vi.fn() };
+  });
+  global.fetch = vi.fn()
+    .mockResolvedValueOnce(response({ task_id: 'task', status: 'RUNNING', last_sequence: 1 }))
+    .mockResolvedValueOnce(response({ capability: 'cap' }))
+    .mockReturnValueOnce(new Promise(resolve => { resolveSnapshot = resolve; }));
+  const wrapper = ({ children }) => (
+    <PipelineContext.Provider value={{ state, dispatch }}>{children}</PipelineContext.Provider>
+  );
+  const { unmount } = renderHook(() => usePipeline('task'), { wrapper });
+  await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+  await act(async () => {
+    listeners.agent_complete({ data: JSON.stringify({ sequence: 2, status: 'RUNNING', agent: 'repo_mapper' }) });
+    listeners.status_update({ data: JSON.stringify({ sequence: 3, status: 'RUNNING' }) });
+    resolveSnapshot(response({ task_id: 'task', status: 'STARTING', last_sequence: 2 }));
+  });
+  await act(async () => {
+    listeners.status_update({ data: JSON.stringify({ sequence: 3, status: 'FAILED' }) });
+  });
+  expect(dispatch.mock.calls.filter(([a]) => a.type === 'HYDRATE_STATE')).toHaveLength(1);
+  expect(dispatch.mock.calls.some(([a]) => a.type === 'SET_STATUS' && a.payload.status === 'FAILED')).toBe(false);
+  unmount();
+});
