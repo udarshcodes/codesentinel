@@ -178,11 +178,15 @@ If no bugs, return: {{"found": false}}"""
         # Randomness used for simulation is not inherently a vulnerability.
         # Keep unproven security contexts visible without changing behavior.
         if finding.get("tool") == "bandit" and finding.get("rule") == "B311":
+            from tools.random_context import sampling_advisory
+            advisory = sampling_advisory(repo_local_path, finding)
             investigated_issues.append({"id": idx, "description": issue_desc,
                                         "severity": finding.get("severity", "low"), "category": "security",
                                         "affected_files": [file_path], "original_finding": finding,
-                                        "remediation_mode": "manual_review", "review_required": True,
-                                        "remediation_reason": "Confirm whether randomness protects a security boundary. Ordinary simulation/sampling does not require cryptographic randomness."})
+                                        "remediation_mode": "manual_review", "review_required": not advisory,
+                                        "sampling_advisory": advisory,
+                                        "remediation_reason": ("Direct mocked sampling contract and no visible Python production consumer; external or dynamic uses are not established. Preserve deterministic behavior."
+                                                               if advisory else "Confirm whether randomness protects a security boundary. Ordinary simulation/sampling does not require cryptographic randomness.")})
             continue
 
         # Test files are protected verification contracts, not lint repair targets.
