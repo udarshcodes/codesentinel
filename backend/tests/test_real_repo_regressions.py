@@ -107,3 +107,40 @@ async def test_dependency_coverage_exposes_unresolved_range(tmp_path):
         result = await agent_dependency_analyzer({"repo_local_path": str(tmp_path)})
     osv.assert_not_called()
     assert any("status is unknown" in note for note in result["dependency_scan_notes"])
+
+
+@pytest.mark.asyncio
+async def test_sampling_context_is_rechecked_after_repair(tmp_path):
+    from agents.bug_investigator import agent_bug_investigator
+    from agents.security_verifier import agent_security_verifier
+    from tools.pipeline_outcome import requires_manual_review
+
+    (tmp_path / "sampler.py").write_text("import random\n\ndef sample_points():\n    return random.random(), random.random()\n")
+    (tmp_path / "test_sampler.py").write_text(
+        'from unittest.mock import patch\nfrom sampler import sample_points\n'
+        'class TestSampling:\n    @patch("sampler.random.random", side_effect=[0.1, 0.9])\n'
+        '    def test_draws(self, draw):\n        self.assertEqual(sample_points(), (0.1, 0.9))\n'
+        '        self.assertEqual(draw.call_count, 2)\n'
+    )
+    finding = {"file": "sampler.py", "line": 4, "tool": "bandit", "rule": "B311",
+               "severity": "LOW", "category": "security", "issue": "PRNG"}
+    with patch("agents.bug_investigator.context_cache.get", return_value=None), patch(
+        "agents.bug_investigator.invoke_llm", new=AsyncMock()
+    ) as llm, patch("tools.test_evidence.collect_baseline_evidence", return_value={"static_findings": [finding], "scanner_notes": []}):
+        result = await agent_bug_investigator({"repo_local_path": str(tmp_path), "static_findings": [finding]})
+    llm.assert_not_called()
+    issue = result["investigated_issues"][0]
+    assert issue["sampling_advisory"] is True
+    assert issue["remediation_mode"] == "manual_review"
+    assert not requires_manual_review(issue)
+    assert not result["dismissed_findings"]
+    state = {"repo_local_path": str(tmp_path), "validation_results": [{"passed": True}],
+             "patches": [{"file": "other.py", "applied": True}], "investigated_issues": [issue]}
+    with patch("agents.security_verifier.agent_static_analysis", new=AsyncMock(return_value={"static_findings": [finding]})):
+        checked = await agent_security_verifier(state)
+        assert checked["security_verified"]
+        assert checked["scan_cleared_issue_ids"] == []
+        (tmp_path / "consumer.py").write_text("from sampler import sample_points\nvalue = sample_points()\n")
+        checked = await agent_security_verifier(state)
+        assert not checked["security_verified"]
+        assert any(f.get("rule") == "B311" for f in checked["security_retry_context"])
