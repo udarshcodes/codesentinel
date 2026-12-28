@@ -144,6 +144,7 @@ async def post_event(status: str, event_name: str, data: dict):
 
 
 async def heartbeat_loop(cancel_event: asyncio.Event, main_task: asyncio.Task):
+    from tools.auth import abort_lease
     failures = 0
     while not cancel_event.is_set():
         try:
@@ -164,6 +165,7 @@ async def heartbeat_loop(cancel_event: asyncio.Event, main_task: asyncio.Task):
                 failures += 1
                 if failures >= 3:
                     print("FATAL: Too many consecutive heartbeat backend failures (500). Terminating execution.")
+                    abort_lease()
                     cancel_event.set()
                     main_task.cancel()
                     break
@@ -172,6 +174,7 @@ async def heartbeat_loop(cancel_event: asyncio.Event, main_task: asyncio.Task):
                 failures += 1
                 if failures >= 3:
                     print("FATAL: Too many consecutive heartbeat failures. Terminating execution.")
+                    abort_lease()
                     cancel_event.set()
                     main_task.cancel()
                     break
@@ -184,6 +187,7 @@ async def heartbeat_loop(cancel_event: asyncio.Event, main_task: asyncio.Task):
             failures += 1
             if failures >= 3:
                 print("FATAL: Too many consecutive heartbeat exceptions. Terminating execution.")
+                abort_lease()
                 cancel_event.set()
                 main_task.cancel()
                 break
@@ -194,7 +198,7 @@ async def consume_publication_retry(state):
     # Consume the retry checkpoint durably before entering publication.
     # After a crash a new worker must not repeat an ambiguous push.
     consumed = {**state, "pr_retry_requested": False, "pr_retry_safe": False,
-                "status": "RUNNING"}
+                "pr_retry_in_progress": True, "status": "RUNNING"}
     res = await authenticated_post(f"/api/v1/job/{TASK_ID}/state",
                                    {"status": "RUNNING", "pipeline_state": consumed})
     if res.status_code != 200:
@@ -452,6 +456,7 @@ async def run_worker():
         usage_baseline = copy.deepcopy(state.get("llm_telemetry", {}))
         cache_baseline = copy.deepcopy(state.get("worker_cache_metrics", {}))
         await consume_publication_retry(state)
+        state["publication_checkpoint_required"] = True
         astream_iter = langgraph_app.astream(state)
 
         fatal_error = False
