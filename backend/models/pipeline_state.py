@@ -48,6 +48,10 @@ class PipelineState(TypedDict, total=False):
     pr_state: NotRequired[str]
     pr_retry_safe: NotRequired[bool]
     pr_retry_requested: NotRequired[bool]
+    pr_publication_started: NotRequired[bool]
+    pr_publication_id: NotRequired[str | None]
+    pr_retry_in_progress: NotRequired[bool]
+    publication_checkpoint_required: NotRequired[bool]
     
     # Approval fields
     awaiting_approval: bool
