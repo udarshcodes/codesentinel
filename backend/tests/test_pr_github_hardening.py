@@ -8,6 +8,7 @@ from tools.github_client import (
     check_token_permissions,
     commit_and_push,
     open_pull_request,
+    resolve_pr_base,
     verify_trusted_workspace,
     register_trusted_workspace
 )
@@ -67,11 +68,12 @@ def test_commit_and_push_failure_sanitizes_token(tmp_path):
 def test_open_pull_request_failure_sanitizes_token():
     with patch("tools.github_client.Github") as mock_g:
         mock_repo = MagicMock()
+        mock_repo.get_branch.return_value.commit.sha = "a" * 40
         mock_repo.create_pull.side_effect = Exception("Failed due to SECRET_TOKEN_456 invalid")
         mock_g.return_value.get_repo.return_value = mock_repo
         
         with pytest.raises(RuntimeError) as exc:
-            open_pull_request("foo/bar", "branch", "title", "body", "SECRET_TOKEN_456", True, "user")
+            open_pull_request("foo/bar", "branch", "title", "body", "SECRET_TOKEN_456", True, "user", base_branch="benchmark-360", base_sha="a" * 40)
             
         assert "SECRET_TOKEN_456" not in str(exc.value)
         assert "***" in str(exc.value)
@@ -119,3 +121,57 @@ def test_create_trusted_pr_workspace_private_no_fallback(mock_get_safe_env):
                 
             assert "SECRET_TOKEN_999" not in str(exc.value)
             assert "***" in str(exc.value)
+
+
+def _branch(name, sha):
+    from types import SimpleNamespace
+    return SimpleNamespace(name=name, commit=SimpleNamespace(sha=sha))
+
+
+def test_resolve_pr_base_prefers_actual_default_at_analyzed_commit():
+    repo = MagicMock()
+    repo.default_branch = "develop"
+    repo.get_branch.return_value = _branch("develop", "a" * 40)
+    assert resolve_pr_base(repo, "a" * 40) == "develop"
+    repo.get_branches.assert_not_called()
+
+
+def test_resolve_pr_base_matches_nondefault_benchmark_branch():
+    repo = MagicMock()
+    repo.default_branch = "main"
+    repo.get_branch.return_value = _branch("main", "b" * 40)
+    repo.get_branches.return_value = [_branch("main", "b" * 40),
+                                      _branch("benchmark-360", "a" * 40)]
+    assert resolve_pr_base(repo, "a" * 40) == "benchmark-360"
+
+
+@pytest.mark.parametrize("matches", [[], ["branch-a", "branch-b"]])
+def test_resolve_pr_base_refuses_stale_or_ambiguous_commit(matches):
+    repo = MagicMock()
+    repo.default_branch = "main"
+    repo.get_branch.return_value = _branch("main", "b" * 40)
+    repo.get_branches.return_value = [_branch(name, "a" * 40) for name in matches]
+    with pytest.raises(ValueError, match="unique live branch"):
+        resolve_pr_base(repo, "a" * 40)
+
+
+@pytest.mark.parametrize("is_owner,head", [(True, "agent/fix"), (False, "user:agent/fix")])
+def test_open_pull_request_targets_verified_base(is_owner, head):
+    with patch("tools.github_client.Github") as github:
+        repo = github.return_value.get_repo.return_value
+        repo.get_branch.return_value = _branch("benchmark-360", "a" * 40)
+        open_pull_request("foo/bar", "agent/fix", "title", "body", "token",
+                          is_owner, "user", True,
+                          base_branch="benchmark-360", base_sha="a" * 40)
+        repo.create_pull.assert_called_once_with(title="title", body="body",
+                                                 head=head, base="benchmark-360", draft=True)
+
+
+def test_open_pull_request_refuses_branch_that_moved():
+    with patch("tools.github_client.Github") as github:
+        repo = github.return_value.get_repo.return_value
+        repo.get_branch.return_value = _branch("benchmark-360", "b" * 40)
+        with pytest.raises(RuntimeError, match="base branch moved"):
+            open_pull_request("foo/bar", "agent/fix", "title", "body", "token",
+                              True, "user", base_branch="benchmark-360", base_sha="a" * 40)
+        repo.create_pull.assert_not_called()

@@ -263,13 +263,15 @@ async def test_successful_publication_clears_an_earlier_repair_error(tmp_path):
     import os
     with patch.dict(os.environ, {"GITHUB_TOKEN": "test-only"}), patch("tools.github_client.check_token_permissions"), patch(
         "tools.github_client.create_trusted_pr_workspace", return_value=str(workspace)), patch(
-        "tools.github_client.prepare_repo_for_push", return_value={"branch_name":"test", "push_repo_url":"https://github.com/example/repo", "repo_name":"example/repo", "is_owner":True, "user_login":"example"}), patch(
+        "tools.github_client.prepare_repo_for_push", return_value={"branch_name":"test", "push_repo_url":"https://github.com/example/repo", "repo_name":"example/repo", "is_owner":True, "user_login":"example", "base_branch":"benchmark-360", "base_sha":"a" * 40}), patch(
         "agents.pr_author.run_isolated_subprocess", return_value={"status":"SUCCESS", "stdout":"app.py\n"}), patch(
         "tools.github_client.commit_and_push", return_value=True), patch(
-        "tools.github_client.open_pull_request", return_value="https://github.com/example/repo/pull/1"), patch("tools.auth.is_lease_lost", return_value=False):
+        "tools.github_client.open_pull_request", return_value="https://github.com/example/repo/pull/1") as publish, patch("tools.auth.is_lease_lost", return_value=False):
         result = await agent_pr_author(state)
     assert result["pr_error"] == ""
     assert result["pr_url"].endswith("/pull/1")
+    assert publish.call_args.kwargs["base_branch"] == "benchmark-360"
+    assert publish.call_args.kwargs["base_sha"] == "a" * 40
 
 
 @pytest.mark.asyncio
