@@ -91,6 +91,9 @@ def js_contract_patch(source, finding):
     arithmetic = _js_arithmetic_patch(source, symbol, tests)
     if arithmetic:
         return arithmetic
+    invocation = _js_string_invocation_patch(source, finding, symbol)
+    if invocation:
+        return invocation
     pattern = (r"(?m)^\s*(?:export\s+)?function\s+" + re.escape(symbol) +
                r"\s*\(\s*(" + _IDENT + r")\s*,\s*(" + _IDENT + r")\s*\)\s*\{\s*([^{}]+?)\s*\}")
     matches = list(re.finditer(pattern, source))
@@ -107,6 +110,53 @@ def js_contract_patch(source, finding):
         if re.fullmatch(r"return\s+" + re.escape(first) + r"\s*\*\s*" + re.escape(second) + r"\s*;", body):
             return _patch(source, body, f"return {first} * ({second} / 100);")
     return None
+
+
+def _js_string_invocation_patch(source, finding, symbol):
+    """Call a returned string method only when literal equality evidence proves it.
+
+    No evaluation of repository JavaScript, no inference from naming alone,
+    and no general method invocation. Preserve the receiver and all other code.
+    """
+    evidence = finding.get("test_evidence") or {}
+    if (finding.get("tool") != "node_test_baseline"
+            or not finding.get("file") or finding["file"] != evidence.get("file")
+            or finding.get("symbol", symbol) != symbol):
+        return None
+    pattern = (r"(?m)^[ \t]*(?:export[ \t]+)?function[ \t]+" + re.escape(symbol)
+               + r"\s*\(\s*(?P<arg>" + _IDENT + r")\s*\)\s*\{\s*"
+               + r"return\s+(?P<member>(?P=arg)\.(?P<method>trim|trimStart|trimEnd|toUpperCase|toLowerCase))\s*;\s*\}")
+    matches = list(re.finditer(pattern, source))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    # Deliberately limited to printable ASCII literals without escapes:
+    # Python and JavaScript have identical semantics on this domain.
+    literal = r"""(?:"[ -!#-\[\]-~]*"|'[ -&(-\[\]-~]*')"""
+    assertion = (r"(?m)^[ \t]*assert\.(?:strictEqual|equal)\(\s*" + re.escape(symbol)
+                 + r"\(\s*(" + literal + r")\s*\)\s*,\s*("
+                 + literal + r")\s*\)\s*;?\s*$")
+    methods = {"trim": lambda v: v.strip(" "), "trimStart": lambda v: v.lstrip(" "),
+               "trimEnd": lambda v: v.rstrip(" "), "toUpperCase": str.upper,
+               "toLowerCase": str.lower}
+    seen = False
+    for test in evidence.get("tests", []):
+        snippet = test.get("source")
+        if not isinstance(snippet, str):
+            return None
+        assertions = list(re.finditer(assertion, snippet))
+        if not assertions:
+            return None
+        for item in assertions:
+            value, expected = (part[1:-1] for part in item.groups())
+            if methods[match["method"]](value) != expected:
+                return None
+            seen = True
+    if not seen:
+        return None
+    old = match.group()
+    end = match.end("member") - match.start()
+    return _patch(source, old, old[:end] + "()" + old[end:])
 
 
 def _js_lifecycle_patch(source, finding, symbol):
