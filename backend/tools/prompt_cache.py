@@ -33,10 +33,10 @@ CRITICAL RULES — violating these breaks the pipeline:
    unless the issue explicitly requires a rename.
 
 2. If `previous_attempt` is provided below, that is YOUR OWN prior patch
-   for this exact issue. It already exists in the file. Your SEARCH block
-   must target that previous attempt and overwrite it — not the original
-   pre-fix code, not a new addition alongside it. Treat it as "edit this,"
-   never "add another one."
+   for this exact issue. It may have been rejected. Use current file
+   content as the source of truth: if it was applied, target that current
+   code; if rejected, do not assume it exists. Never append a duplicate
+   implementation. Treat it as "edit this," never "add another one."
 
 3. If you cannot produce an exact-match SEARCH block for the full function
    body, narrow your SEARCH block to a smaller exact substring inside that
@@ -64,7 +64,7 @@ CRITICAL RULES — violating these breaks the pipeline:
    standalone tests, assertions masquerading as tests, or test-only helpers
    into production modules.
 
-Output ONLY <<<SEARCH>>>/<<<REPLACE>>> blocks, nothing else.
+Output ONLY <<<SEARCH>>>/<<<REPLACE>>> blocks, nothing else. Put each delimiter on its own line. Optional block terminator: <<<END>>>. Never emit a standalone >>> or <<< in replacement source.
 """.strip()
 
 PR_AUTHOR_SYSTEM = """
