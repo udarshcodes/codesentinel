@@ -25,16 +25,31 @@ def client():
 def test_new_analysis_creates_new_task(client, clean_db, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "mock_token")
     
+    pinned_sha = "a" * 40
+
     class MockResponse:
-        status_code = 201
+        status_code = 204
         text = ""
+
+    class MockCommitResponse:
+        status_code = 200
+
+        def json(self):
+            return {"sha": pinned_sha}
         
     class MockAsyncClient:
         async def __aenter__(self):
             return self
         async def __aexit__(self, exc_type, exc_val, exc_tb):
             pass
+        async def get(self, url, **kwargs):
+            assert url == "https://api.github.com/repos/foo/bar/commits/HEAD"
+            return MockCommitResponse()
+
         async def post(self, *args, **kwargs):
+            inputs = kwargs["json"]["inputs"]
+            assert inputs["commit_sha"] == pinned_sha
+            assert JobManager.get_job(inputs["task_id"])["commit_sha"] == pinned_sha
             return MockResponse()
             
     monkeypatch.setattr("httpx.AsyncClient", MockAsyncClient)
@@ -54,6 +69,7 @@ def test_new_analysis_creates_new_task(client, clean_db, monkeypatch):
     job = JobManager.get_job(task_id)
     assert job["worker_attempt_id"] is not None
     assert job["status"] == "DISPATCHING"
+    assert job["commit_sha"] == pinned_sha
 
 def test_already_completed_task_cannot_rerun(clean_db):
     task_id = str(uuid.uuid4())
