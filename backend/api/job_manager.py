@@ -826,7 +826,9 @@ class JobManager:
             cursor.execute(
                 """SELECT task_id, repo_url, status, created_at, updated_at, pipeline_state, 
                           approval_decision, commit_sha, view_token,
-                          worker_started_at, worker_heartbeat_at, next_retry, worker_attempt_id
+                          worker_started_at, worker_heartbeat_at, next_retry, worker_attempt_id,
+                          (SELECT COALESCE(MAX(sequence), 0) FROM job_events
+                           WHERE job_events.task_id = jobs.task_id)
                    FROM jobs WHERE task_id = ?""",
                 (task_id,),
             )
@@ -849,7 +851,8 @@ class JobManager:
             "worker_started_at": row[9],
             "worker_heartbeat_at": row[10],
             "next_retry": row[11],
-            "worker_attempt_id": row[12]
+            "worker_attempt_id": row[12],
+            "last_sequence": row[13]
         }
 
     @classmethod
@@ -1637,7 +1640,8 @@ class JobManager:
     def subscribe(cls, task_id: str) -> asyncio.Queue:
         if task_id not in cls._live_queues:
             cls._live_queues[task_id] = []
-        q = asyncio.Queue()
+        # One wake-up is sufficient; consumers replay from durable storage.
+        q = asyncio.Queue(maxsize=1)
         cls._live_queues[task_id].append(q)
         return q
 
