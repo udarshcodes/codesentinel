@@ -346,81 +346,23 @@ async def run_worker():
             await post_event("FAILED", "pipeline_error", {"error": err_msg})
             sys.exit(1)
 
-        # Worker Resume: ALWAYS reconstruct workspace and do not trust persisted path
-        print("Reconstructing workspace unconditionally for resumed job...")
-        import tempfile
-        import subprocess
-        from tools.subprocess_runner import get_safe_env
-        from tools.patch_applier import apply_patch
-        
-        temp_base = os.getenv("TEMP_REPO_PATH", "/tmp/repos")
-        os.makedirs(temp_base, exist_ok=True)
-        new_path = tempfile.mkdtemp(prefix="codesentinel_", dir=temp_base)
-        
-        _repo_url = state.get("repo_url")
-        _commit_sha = state.get("commit_sha")
-        
-        if not _repo_url:
-            raise ValueError("Cannot reconstruct workspace: missing REPO_URL.")
-            
+        # Only reconstruct a completed checkpoint. Before mapping, the mapper
+        # owns the first checkout; a second clone would leak when it replaces
+        # repo_local_path. Never clean up a path from an old worker's checkpoint.
+        from tools.resume_workspace import restore_workspace
+        state["repo_local_path"] = ""
         try:
-            if _repo_url in ["test", "test_repo", "http://repo"]:
-                print("Bypassing workspace reconstruction for unit test.")
-                state["repo_local_path"] = new_path
-            else:
-                from tools.subprocess_runner import clone_github_repo
-                github_token = os.environ.get("GITHUB_TOKEN", "")
-                clone_github_repo(_repo_url, new_path, github_token)
-                    
-                safe_env = get_safe_env(keep_github_token=False)
-                subprocess.run(["git", "config", "core.hooksPath", "/dev/null"], cwd=new_path, check=True, env=safe_env)
-                
-                if _commit_sha:
-                    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "checkout", _commit_sha], cwd=new_path, check=True, env=safe_env)
-                    res_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=new_path, check=True, env=safe_env, capture_output=True, text=True)
-                    if res_head.stdout.strip() != _commit_sha:
-                        err_msg = "CRITICAL: Base commit mismatch during workspace reconstruction."
-                        print(err_msg)
-                        await post_event("FAILED", "pipeline_error", {"error": err_msg})
-                        sys.exit(1)
-                else:
-                    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "checkout"], cwd=new_path, check=True, env=safe_env)
-        except Exception as e:
-            err_msg = f"CRITICAL: Failed to reconstruct workspace: {e}"
+            state["repo_local_path"] = restore_workspace(state)
+        except Exception as exc:
+            err_msg = f"CRITICAL: Failed to reconstruct workspace ({type(exc).__name__})."
             print(err_msg)
-            await post_event("FAILED", "pipeline_error", {"error": err_msg})
+            try:
+                await post_event("FAILED", "pipeline_error", {"error": err_msg})
+            finally:
+                heartbeat_task.cancel()
             sys.exit(1)
-            
-        # Re-apply patches to restore pipeline state
-        for patch in state.get("patches", []):
-            if isinstance(patch, dict) and patch.get("applied") and patch.get("file"):
-                try:
-                    patch_content = patch.get("patch") or patch.get("patch_text")
-                    if not patch_content:
-                        err_msg = "CRITICAL: Persisted patch is missing secure SEARCH and REPLACE content (patch_text). Cannot safely reconstruct workspace."
-                        print(err_msg)
-                        state["status"] = "FAILED"
-                        state["pr_error"] = err_msg
-                        await post_event("FAILED", "pipeline_error", {"error": err_msg})
-                        sys.exit(1)
-                    from tools.repair_scope import apply_scoped_patch
-                    res = apply_scoped_patch(apply_patch, state, patch_content, new_path, patch["file"], patch.get("patch_id"))
-                    if not res.get("success"):
-                        err_msg = f"CRITICAL: Failed to reapply patch during reconstruction: {res.get('stderr')}"
-                        print(err_msg)
-                        state["status"] = "FAILED"
-                        state["pr_error"] = err_msg
-                        await post_event("FAILED", "pipeline_error", {"error": err_msg})
-                        sys.exit(1)
-                except Exception as e:
-                    err_msg = f"CRITICAL: Exception applying patch during reconstruction: {e}"
-                    print(err_msg)
-                    state["status"] = "FAILED"
-                    state["pr_error"] = err_msg
-                    await post_event("FAILED", "pipeline_error", {"error": err_msg})
-                    sys.exit(1)
-        
-        state["repo_local_path"] = new_path
+            return
+
     else:
         state = {
             "task_id": TASK_ID,
