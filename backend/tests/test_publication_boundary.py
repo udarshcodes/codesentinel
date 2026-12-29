@@ -88,3 +88,45 @@ def test_dependency_repair_cannot_suppress_tests(tmp_path, filename, source, rep
     assert target.read_text() == source + "\n"
     assert apply_scoped_patch(apply_patch, {}, proposal(repair), str(tmp_path), filename)["success"]
     assert target.read_text() == repair + "\n"
+
+
+@pytest.mark.asyncio
+async def test_net_zero_replay_never_pushes_or_opens_pr(tmp_path, monkeypatch):
+    import subprocess
+    analyzed = tmp_path / "analyzed"
+    analyzed.mkdir()
+    workspace = tmp_path / "trusted"
+    workspace.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=workspace, text=True, timeout=20)
+    git("init", "-q")
+    (workspace / "app.py").write_text("value = 1\n")
+    git("add", "app.py")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "baseline")
+    sha = git("rev-parse", "HEAD").strip()
+    monkeypatch.setenv("GITHUB_TOKEN", "test-only")
+    monkeypatch.setattr("tools.github_client.check_token_permissions", Mock())
+    monkeypatch.setattr("tools.github_client.create_trusted_pr_workspace", Mock(return_value=str(workspace)))
+    monkeypatch.setattr("tools.github_client.prepare_repo_for_push", Mock(return_value={
+        "base_branch": "main", "base_sha": sha}))
+    monkeypatch.setattr("tools.auth.is_lease_lost", lambda: False)
+    push = Mock(side_effect=AssertionError("net-zero replay reached push"))
+    publish = Mock(side_effect=AssertionError("net-zero replay reached publication"))
+    monkeypatch.setattr("tools.github_client.commit_and_push", push)
+    monkeypatch.setattr("tools.github_client.open_pull_request", publish)
+    def real_git(cmd, **kwargs):
+        assert kwargs["cwd"] == str(workspace)
+        return {"status": "SUCCESS", "stdout": git(*cmd[1:])}
+    monkeypatch.setattr(pr_author, "run_isolated_subprocess", real_git)
+    patches = [
+        {"file": "app.py", "applied": True, "patch_text":
+         f"<<<SEARCH>>>\nvalue = {before}\n<<<REPLACE>>>\nvalue = {after}\n<<<END>>>"}
+        for before, after in [(1, 2), (2, 1)]
+    ]
+    result = await pr_author.agent_pr_author({"repo_url": "https://github.com/example/repo",
+        "commit_sha": sha, "repo_local_path": str(analyzed), "patches": patches})
+    assert not result["pr_url"] and result["pr_error"] == "No valid code changes were generated."
+    push.assert_not_called()
+    publish.assert_not_called()
+    assert not workspace.exists()

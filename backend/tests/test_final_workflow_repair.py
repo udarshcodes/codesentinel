@@ -91,16 +91,18 @@ def test_forged_trusted_marker_cannot_bypass_trust():
 @patch("worker.authenticated_post")
 @patch("worker.authenticated_get")
 @patch("tools.sandbox_runner.check_sandbox_capabilities")
-def test_worker_resumes_on_fresh_filesystem(mock_check, mock_get, mock_post):
+def test_worker_resumes_on_fresh_filesystem(mock_check, mock_get, mock_post, tmp_path):
     """Test 5 & 6 & 7 & 8: Worker reconstructs repository from repo_url and commit_sha if repo_local_path is missing."""
     import worker
     
-    stale_path = "/tmp/does_not_exist_xyz123"
+    stale_path = str(tmp_path / "old-worker")
     assert not os.path.exists(stale_path)
+    sha = "a" * 40
 
     existing_state = {
         "repo_url": "https://github.com/dummy/repo",
-        "commit_sha": "abc1234",
+        "commit_sha": sha,
+        "last_completed_node": "code_generator",
         "repo_local_path": stale_path,
         "patches": [{"applied": True, "patch": "dummy_patch", "file": "dummy.py"}]
     }
@@ -120,7 +122,8 @@ def test_worker_resumes_on_fresh_filesystem(mock_check, mock_get, mock_post):
         "BACKEND_URL": "http://backend",
         "WORKER_ATTEMPT_ID": "w1",
         "WORKER_WEBHOOK_SECRET": "secret",
-        "ENVIRONMENT": "production"
+        "ENVIRONMENT": "production",
+        "TEMP_REPO_PATH": str(tmp_path / "workspaces")
     }
 
     with patch.dict(os.environ, env_vars), \
@@ -132,11 +135,11 @@ def test_worker_resumes_on_fresh_filesystem(mock_check, mock_get, mock_post):
          patch("worker.BACKEND_URL", "http://backend"), \
          patch("worker.WORKER_ATTEMPT_ID", "w1"), \
          patch("worker.WORKER_SECRET", "secret"):
-        mock_run.return_value.stdout = "abc1234\n"
+        mock_run.return_value.stdout = sha + "\n"
         
-        # Stop worker after first node
+        # Resume after the saved code generation checkpoint, not the mapper.
         async def mock_iter():
-            yield {"repo_mapper": {"repo_local_path": "dummy"}}
+            yield {"validator": {"validation_results": []}}
             
         mock_astream.return_value = mock_iter()
 
@@ -144,7 +147,11 @@ def test_worker_resumes_on_fresh_filesystem(mock_check, mock_get, mock_post):
 
         # Check if git clone was called
         clone_calls = [c for c in mock_run.call_args_list if len(c.args) > 0 and "clone" in c.args[0]]
-        assert len(clone_calls) > 0
+        assert len(clone_calls) == 1
+        new_path = clone_calls[0].args[0][-1]
+        assert new_path != stale_path
+        assert mock_astream.call_args.args[0]["repo_local_path"] == new_path
+        assert not os.path.exists(new_path)
         
         # Check if apply_patch was called
-        mock_apply.assert_called_once_with("dummy_patch", clone_calls[0].args[0][-1], "dummy.py")
+        mock_apply.assert_called_once_with("dummy_patch", new_path, "dummy.py")
