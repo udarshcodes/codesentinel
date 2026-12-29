@@ -3,6 +3,7 @@ import sqlite3
 import json
 import uuid
 import asyncio
+import subprocess
 from datetime import datetime, timezone, timedelta
 from fastapi.testclient import TestClient
 
@@ -65,12 +66,37 @@ async def mock_get(path):
 auth.authenticated_post = mock_post
 auth.authenticated_get = mock_get
 
-def _create_job_state(task_id, repair_plan, approval_payload, cycle_id):
+@pytest.fixture
+def local_resume_repo(tmp_path, monkeypatch):
+    """Use a real pinned Git checkout while keeping the approval API test offline."""
+    source = tmp_path / "source"
+    source.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+    (source / "app.py").write_text("value = 1\n")
+    subprocess.run(["git", "add", "app.py"], cwd=source, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit", "-qm", "baseline"], cwd=source, check=True,
+    )
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    monkeypatch.setenv("TEMP_REPO_PATH", str(tmp_path / "workspaces"))
+
+    def clone_local(url, target, token):
+        assert url == "test_repo"
+        subprocess.run(["git", "clone", "-q", "--no-checkout", str(source), target],
+                       check=True, timeout=30)
+
+    monkeypatch.setattr("tools.subprocess_runner.clone_github_repo", clone_local)
+    return sha
+
+
+def _create_job_state(task_id, repair_plan, approval_payload, cycle_id, commit_sha):
     init_db()
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     cursor = conn.cursor()
     
     p_state = {
+        "commit_sha": commit_sha,
         "awaiting_approval": True,
         "approval_state": "pending",
         "approval_payload": approval_payload,
@@ -106,7 +132,7 @@ def setup_worker_env(task_id):
     worker.BACKEND_URL = "http://testserver"
     return worker
     
-def test_two_fix_code_generator_persistence():
+def test_two_fix_code_generator_persistence(local_resume_repo):
     task_id = "test-cgen-persistence-" + str(uuid.uuid4())
     cycle_id = "cycle1"
     
@@ -115,7 +141,7 @@ def test_two_fix_code_generator_persistence():
         {"fix_id": "B", "status": "pending", "risk_level": "high-risk"}
     ]
     
-    _create_job_state(task_id, repair_plan, {"fix_id": "A"}, cycle_id)
+    _create_job_state(task_id, repair_plan, {"fix_id": "A"}, cycle_id, local_resume_repo)
     
     res_a = client.post(f"/api/v1/job/{task_id}/issue-approval-token", headers={"Authorization": "Bearer view123"})
     tok_a = res_a.json()["approval_token"]
@@ -182,7 +208,7 @@ def test_two_fix_code_generator_persistence():
     res_app_b = client.post(f"/api/v1/approve/{task_id}", json={"approval_token": tok_b, "decision": "approved", "fix_id": "B", "approval_cycle_id": cycle_b})
     assert res_app_b.status_code == 200
 
-def test_three_fix_code_generator_persistence():
+def test_three_fix_code_generator_persistence(local_resume_repo):
     task_id = "test-cgen-persistence3-" + str(uuid.uuid4())
     cycle_id = "cycle1"
     
@@ -192,7 +218,7 @@ def test_three_fix_code_generator_persistence():
         {"fix_id": "C", "status": "pending", "risk_level": "high-risk"}
     ]
     
-    _create_job_state(task_id, repair_plan, {"fix_id": "A"}, cycle_id)
+    _create_job_state(task_id, repair_plan, {"fix_id": "A"}, cycle_id, local_resume_repo)
     
     class MockGraphGen:
         def __init__(self, patch_val):
