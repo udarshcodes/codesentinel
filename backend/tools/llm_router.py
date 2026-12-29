@@ -5,6 +5,7 @@ per-agent token budgets, retry/fallback logic, and telemetry.
 
 import json
 import asyncio
+import re
 import tiktoken
 from langchain_groq import ChatGroq
 from config import GROQ_API_KEYS, PRIMARY_MODELS, FALLBACK_MODEL
@@ -121,9 +122,14 @@ async def invoke_llm(
     
     models_to_try.append(FALLBACK_MODEL)
     
-    last_error_str = "max_retries_exceeded"
+    # Keep the outcome of each tier: a final unavailable model must not erase
+    # earlier schema failures or turn a permanent error into a quota wait.
+    failure_kinds = set()
+    rate_limited_model = None
     
-    for current_model in models_to_try:
+    for current_model in dict.fromkeys(models_to_try):
+        unavailable = False
+        use_strict_json = expect_json and not json_array
         cached_response = get_cached(prompt, current_model)
         if cached_response:
             print(f"[LLMRouter] Cache hit for {current_model}. Skipping API call.")
@@ -142,14 +148,14 @@ async def invoke_llm(
                 try:
                     api_key, key_idx = get_next_key()
                 except RuntimeError as e:
-                    if "DATABASE_URL" in str(e):
-                        raise  # Do not swallow configuration errors as LLM exhaustion
+                    if "all api keys" not in str(e).lower():
+                        raise  # Database/configuration failures are not capacity exhaustion.
                     # All keys including emergency are exhausted
                     raise LLMExhaustionError(
                         status="WAITING_FOR_LLM_CAPACITY", 
                         model=current_model, 
                         reset_time=300.0, 
-                        last_error=str(e)
+                        last_error="All API keys exhausted or rate-limited."
                     )
                 
                 llm = ChatGroq(
@@ -157,8 +163,8 @@ async def invoke_llm(
                     api_key=api_key,
                     max_tokens=budget["completion"],
                 )
-                # Retry without strict json mode if it failed validation on the API side
-                use_strict_json = expect_json and not json_array and "json_validate_failed" not in last_error_str
+                # Once the provider rejects strict JSON for this model, keep it disabled
+                # for the remaining attempts in this tier.
                 if use_strict_json:
                     llm = llm.bind(response_format={"type": "json_object"})
 
@@ -201,16 +207,39 @@ async def invoke_llm(
                 
                 except Exception as e:
                     err_str = str(e).lower()
-                    last_error_str = err_str
-                    if "rate limit" in err_str or "429" in err_str:
+                    status_code = getattr(e, "status_code", None)
+                    if status_code is None:
+                        match = re.search(r"(?:error code:|http status|http)\s*(\d{3})\b", err_str)
+                        status_code = int(match.group(1)) if match else None
+                    if status_code == 429 or (status_code is None and "rate limit" in err_str):
+                        rate_limited_model = current_model
                         mark_rate_limited(key_idx)
                         if key_idx == -1:
                             print("[LLMRouter] Emergency key also rate limited.")
-                        continue # Try next key
+                        continue
+                    if status_code == 404 or "model_not_found" in err_str:
+                        failure_kinds.add("unavailable")
+                        unavailable = True
+                        print(f"[LLMRouter] Model unavailable: {current_model}. Trying next tier.")
+                        break
+                    if "json_validate_failed" in err_str:
+                        use_strict_json = False
+                        failure_kinds.add("schema")
+                    elif isinstance(e, json.JSONDecodeError) or (
+                        isinstance(e, ValueError) and err_str in {
+                            "no json block found in response",
+                            "mismatched braces/brackets in json response",
+                        }
+                    ):
+                        failure_kinds.add("schema")
                     else:
-                        print(f"[LLMRouter] {agent_name} attempt {attempt} failed (model={current_model}): {e}")
-                        break # Not a rate limit, break key loop and increment attempt
+                        failure_kinds.add("provider")
+                    # Provider error bodies can contain generated source or secrets.
+                    print(f"[LLMRouter] {agent_name} attempt {attempt} failed (model={current_model}, status={status_code}, type={type(e).__name__})")
+                    break
             
+            if unavailable:
+                break
             if success:
                 _record(agent_name, prompt_tokens, completion_tokens, current_model)
                 set_cached(prompt, current_model, raw)
@@ -219,19 +248,25 @@ async def invoke_llm(
                 return raw
                 
         # If we exhausted attempts for this model, we move to the next model in models_to_try
-        print(f"[LLMRouter] Exhausted {MAX_RETRIES_PER_TIER} attempts for model {current_model}. Moving to next.")
+        if not unavailable:
+            print(f"[LLMRouter] Exhausted {MAX_RETRIES_PER_TIER} attempts for model {current_model}. Moving to next.")
 
     # All models exhausted
-    if expect_json and ("expecting value" in last_error_str or "json" in last_error_str or "mismatched" in last_error_str):
+    if rate_limited_model is not None:
+        raise LLMExhaustionError(
+            status="WAITING_FOR_LLM_CAPACITY",
+            model=rate_limited_model,
+            reset_time=300.0,
+            last_error="Provider rate limit reached."
+        )
+
+    # Preserve the existing schema-only fallback when remaining models are
+    # unavailable; never report a non-quota provider error as rate limiting.
+    if expect_json and "schema" in failure_kinds and failure_kinds <= {"schema", "unavailable"}:
         print(f"[LLMRouter] All models failed to produce valid JSON for {agent_name}. Safe fallback triggered.")
         return [] if json_array else {}
 
-    raise LLMExhaustionError(
-        status="WAITING_FOR_LLM_CAPACITY", 
-        model=current_model if 'current_model' in locals() else "unknown", 
-        reset_time=300.0, 
-        last_error=last_error_str
-    )
+    raise RuntimeError(f"LLM request failed for {agent_name}: no usable model response (not a capacity wait).")
 
 def _parse_cache_or_raw(raw: str, expect_json: bool, json_array: bool, agent_name: str, prompt_tokens: int, current_model: str, prompt: str):
     _record(agent_name, prompt_tokens, 0, current_model)
